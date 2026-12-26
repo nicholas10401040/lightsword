@@ -1,0 +1,22 @@
+name: Build iOS
+on: [push, workflow_dispatch]
+jobs:
+  ios:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build mod
+        run: |
+          command -v ninja || brew install ninja
+          cmake -G Ninja -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0
+          cmake --build build --parallel
+      - name: Add mod to the app
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash package.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dusklight-light-sword-ios
+          path: out/*
