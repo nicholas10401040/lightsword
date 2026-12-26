@@ -1,0 +1,22 @@
+name: Get code
+on:
+  push:
+    branches: [sol-meter]
+    paths: ['.github/workflows/peek.yml']
+jobs:
+  peek:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          git clone --depth 1 --branch v2.0.3 https://github.com/TwilitRealm/dusklight.git d
+          cd d
+          mkdir ../out
+          grep -rnIiE "quick.?transform|LightSword|Kantera" src include > ../out/search.txt || true
+          cp --parents src/d/d_cc_uty.cpp src/d/d_meter2.cpp src/d/d_meter2_draw.cpp \
+            src/d/actor/d_a_alink.cpp include/d/d_meter2.h include/d/d_meter2_draw.h \
+            include/d/d_meter2_info.h include/d/d_cc_uty.h include/d/actor/d_a_alink.h ../out || true
+          cp -r --parents sdk ../out || true
+      - uses: actions/upload-artifact@v7
+        with:
+          name: code-for-claude
+          path: out/
