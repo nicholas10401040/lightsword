@@ -19,7 +19,6 @@
 #include "d/d_pane_class.h"
 #include "d/d_stage.h"
 #include "f_op/f_op_actor_mng.h"
-#include "m_Do/m_Do_controller_pad.h"
 
 DEFINE_MOD();
 IMPORT_SERVICE(LogService, svc_log);
@@ -29,7 +28,7 @@ IMPORT_SERVICE(UiService, svc_ui);
 
 DEFINE_HOOK(&daAlink_c::checkLightSwordMtrl, CheckLightSwordMtrl);
 DEFINE_HOOK(cc_at_check, CcAtCheck);
-DEFINE_HOOK(&daAlink_c::setStickData, SetStickData);
+DEFINE_HOOK(&daAlink_c::handleWolfHowl, HandleWolfHowl);
 DEFINE_HOOK(&dMeter2Draw_c::drawKanteraScreen, DrawKanteraScreen);
 
 namespace {
@@ -93,45 +92,20 @@ void on_light_sword_check_post(ModContext*, void* args, void*, void*) {
     g_forced = true;
 }
 
-// R + X switches Sol on and off, and stops X from using its item.
-void on_stick_data_post(ModContext*, void* args, void*, void*) {
+// The game's own R + X shortcut (wolf howl) takes the X press before anything else
+// sees it, so the Sol switch listens there. Wolf howling is left alone.
+HookAction on_wolf_howl_pre(ModContext*, void* args, void*, void*) {
     daAlink_c* link = mods::arg<daAlink_c*>(args, 0);
-
-    // Temporary button test: write what the game sees to the log.
-    static bool hookSeen = false;
-    static bool rWasHeld = false;
-    const bool lockR = mDoCPd_c::getHoldLockR(PAD_1);
-    const bool clickR = mDoCPd_c::getHoldR(PAD_1);
-    const bool xPressed = mDoCPd_c::getTrigX(PAD_1);
-    if (!hookSeen) {
-        hookSeen = true;
-        svc_log->info(mod_ctx, "SOLTEST input hook is running");
-    }
-    if (xPressed || ((lockR || clickR) && !rWasHeld)) {
-        char line[128];
-        std::snprintf(line, sizeof(line), "SOLTEST X=%d lockR=%d R=%d item=%d usable=%d sol=%d",
-            static_cast<int>(xPressed), static_cast<int>(lockR), static_cast<int>(clickR),
-            static_cast<int>(link->mEquipItem), static_cast<int>(sol_usable(link)),
-            static_cast<int>(g_solOn));
-        svc_log->info(mod_ctx, line);
-    }
-    rWasHeld = lockR || clickR;
-
     // Only with the sword drawn (0x103). Stowing it never changes the switch.
-    if (!get_bool(g_buttonVar) || !sol_usable(link) || link->mEquipItem != 0x103 ||
-        (!mDoCPd_c::getHoldLockR(PAD_1) && !mDoCPd_c::getHoldR(PAD_1)))
-    {
-        return;
+    if (!get_bool(g_buttonVar) || !sol_usable(link) || link->mEquipItem != 0x103) {
+        return HOOK_CONTINUE;
     }
-    if (mDoCPd_c::getTrigX(PAD_1)) {
-        if (g_solOn) {
-            g_solOn = false;
-        } else if (!get_bool(g_meterVar) || g_solCharge > 0) {
-            g_solOn = true;
-        }
+    if (g_solOn) {
+        g_solOn = false;
+    } else if (!get_bool(g_meterVar) || g_solCharge > 0) {
+        g_solOn = true;
     }
-    link->mItemTrigger &= ~daAlink_c::BTN_X;
-    link->mItemButton &= ~daAlink_c::BTN_X;
+    return HOOK_CONTINUE;
 }
 
 HookAction on_damage_pre(ModContext*, void* args, void*, void*) {
@@ -175,10 +149,10 @@ void on_damage_post(ModContext*, void* args, void*, void*) {
     }
 
     // Temporary test: write each sword hit's numbers to the log.
-    char line[96];
-    std::snprintf(line, sizeof(line), "SOLHIT before=%d after=%d glow=%d meter=%d",
+    char line[128];
+    std::snprintf(line, sizeof(line), "SOLHIT before=%d after=%d glow=%d meter=%d enemy=%d",
         g_healthBefore, static_cast<int>(enemy->health), static_cast<int>(g_forced),
-        g_solCharge);
+        g_solCharge, static_cast<int>(fopAcM_GetName(enemy)));
     svc_log->info(mod_ctx, line);
 
     // Overkill does not count.
@@ -186,6 +160,11 @@ void on_damage_post(ModContext*, void* args, void*, void*) {
     int removed = g_healthBefore - after;
     if (removed <= 0) {
         return;
+    }
+    // The armored Helmasaur uses a placeholder health (such as 2000), so count a hit
+    // on it as one normal slash. Every other enemy and boss stays proportional.
+    if (fopAcM_GetName(enemy) == fpcNm_E_MM_e && g_healthBefore >= 1000) {
+        removed = 20;
     }
 
     if (g_forced) {
@@ -298,7 +277,7 @@ MOD_EXPORT ModResult mod_initialize(ModError*) {
         result = mods::hook::add_post<CcAtCheck>(on_damage_post);
     }
     if (result == MOD_OK) {
-        result = mods::hook::add_post<SetStickData>(on_stick_data_post);
+        result = mods::hook::add_pre<HandleWolfHowl>(on_wolf_howl_pre);
     }
     if (result == MOD_OK) {
         result = mods::hook::add_post<DrawKanteraScreen>(on_meter_draw_post);
