@@ -1,0 +1,19 @@
+name: Get effect code
+on:
+  push:
+    paths: ['.github/workflows/peek5.yml']
+jobs:
+  peek:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          git clone --depth 1 --branch v2.0.3 https://github.com/TwilitRealm/dusklight.git d
+          cd d
+          mkdir ../out
+          cp --parents src/d/d_particle.cpp include/d/d_particle*.h src/d/actor/d_a_alink_effect.inc ../out/ || true
+          cp -r --parents libs/JSystem/include/JSystem/JParticle include/JSystem/JParticle ../out/ || true
+          grep -rnE "readScene|Pscene|Psc[0-9]" src include > ../out/search.txt || true
+      - uses: actions/upload-artifact@v7
+        with:
+          name: effect-code
+          path: out/
