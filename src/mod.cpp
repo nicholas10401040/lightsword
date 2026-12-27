@@ -12,6 +12,7 @@
 #include "JSystem/J2DGraph/J2DGrafContext.h"
 #include "JSystem/J2DGraph/J2DScreen.h"
 #include "d/actor/d_a_alink.h"
+#include "d/actor/d_a_arrow.h"
 #include "d/d_cc_d.h"
 #include "d/d_cc_uty.h"
 #include "d/d_com_inf_game.h"
@@ -29,12 +30,17 @@ IMPORT_SERVICE(UiService, svc_ui);
 DEFINE_HOOK(&daAlink_c::checkLightSwordMtrl, CheckLightSwordMtrl);
 DEFINE_HOOK(cc_at_check, CcAtCheck);
 DEFINE_HOOK(&daAlink_c::handleWolfHowl, HandleWolfHowl);
+DEFINE_HOOK(&daAlink_c::setBowModel, SetBowModel);
+DEFINE_HOOK(&daAlink_c::checkUpperItemActionBow, UpperActionBow);
+DEFINE_HOOK(&daArrow_c::arrowShooting, ArrowShooting);
 DEFINE_HOOK(&dMeter2Draw_c::drawKanteraScreen, DrawKanteraScreen);
 
 namespace {
 
 // Full meter, in enemy health points (about 30 normal Master Sword slashes).
 constexpr int kSolMax = 600;
+constexpr int kArrowCost = kSolMax / 5;  // 5 light arrows from a full meter
+constexpr int kArrowDamage = 200;        // same as a Light Sword hit
 
 ConfigVarHandle g_enabledVar = 0;
 ConfigVarHandle g_damageVar = 0;
@@ -50,6 +56,10 @@ int g_healthBefore = 0;
 bool g_swordHit = false;
 float g_meterX = 0.0f;
 float g_meterY = 40.0f;
+bool g_solBow = false;   // decided each time the bow is drawn
+bool g_arrowHit = false;
+const void* g_solArrows[6] = {};  // colliders of light arrows in flight
+int g_nextArrow = 0;
 
 bool get_bool(ConfigVarHandle var) {
     bool value = false;
@@ -108,16 +118,83 @@ HookAction on_wolf_howl_pre(ModContext*, void* args, void*, void*) {
     return HOOK_CONTINUE;
 }
 
+// Whether Sol is switched on and charged right now.
+bool sol_ready(daAlink_c* link) {
+    return sol_usable(link) && (!get_bool(g_buttonVar) || g_solOn) &&
+           (!get_bool(g_meterVar) || g_solCharge > 0);
+}
+
+// Checked when the bow is taken out: Sol on gives the light bow.
+void on_bow_drawn_post(ModContext*, void* args, void*, void*) {
+    daAlink_c* link = mods::arg<daAlink_c*>(args, 0);
+    g_solBow = link->mEquipItem != dItemNo_HAWK_ARROW_e && sol_ready(link);
+}
+
+// The light bow cannot use bomb arrows: swap back to a plain arrow.
+HookAction on_bow_action_pre(ModContext*, void* args, void*, void*) {
+    daAlink_c* link = mods::arg<daAlink_c*>(args, 0);
+    if (g_solBow && sol_usable(link) && link->mEquipItem != dItemNo_PACHINKO_e &&
+        (!get_bool(g_meterVar) || g_solCharge > 0) && link->field_0x301e == 1)
+    {
+        link->field_0x301e = 0;
+        if (link->mItemAcKeep.getActor() != nullptr) {
+            link->deleteArrow();
+            link->makeArrow();
+        }
+    }
+    return HOOK_CONTINUE;
+}
+
+// A shot from the light bow becomes a light arrow and uses the meter.
+void on_arrow_shot_post(ModContext*, void* args, void*, void*) {
+    daArrow_c* arrow = mods::arg<daArrow_c*>(args, 0);
+    const void* collider = static_cast<dCcD_GObjInf*>(&arrow->field_0x688);
+    for (const void*& slot : g_solArrows) {
+        if (slot == collider) {
+            slot = nullptr;
+        }
+    }
+
+    daAlink_c* link = static_cast<daAlink_c*>(dComIfGp_getPlayer(0));
+    if (!g_solBow || link == nullptr || arrow->mArrowType != 0 || !sol_usable(link) ||
+        fopAcM_SearchByName(fpcNm_B_GND_e) != nullptr)
+    {
+        return;
+    }
+    if (get_bool(g_meterVar)) {
+        if (g_solCharge <= 0) {
+            return;
+        }
+        // Any charge left is enough for one last shot.
+        g_solCharge -= kArrowCost;
+        if (g_solCharge <= 0) {
+            g_solCharge = 0;
+            g_solOn = false;
+        }
+    }
+    arrow->field_0x688.SetAtMtrl(dCcD_MTRL_LIGHT);
+    g_solArrows[g_nextArrow] = collider;
+    g_nextArrow = (g_nextArrow + 1) % 6;
+}
+
 HookAction on_damage_pre(ModContext*, void* args, void*, void*) {
     fopAc_ac_c* enemy = mods::arg<fopAc_ac_c*>(args, 0);
     dCcU_AtInfo* info = mods::arg<dCcU_AtInfo*>(args, 1);
     g_masked = nullptr;
     g_swordHit = false;
+    g_arrowHit = false;
     if (enemy == nullptr || info == nullptr || info->mpCollider == nullptr) {
         return HOOK_CONTINUE;
     }
 
     dCcD_GObjInf* collider = static_cast<dCcD_GObjInf*>(info->mpCollider);
+    for (const void* slot : g_solArrows) {
+        if (slot == static_cast<const void*>(collider)) {
+            g_arrowHit = true;
+            g_healthBefore = enemy->health;
+            return HOOK_CONTINUE;
+        }
+    }
     if (!collider->ChkAtType(AT_TYPE_NORMAL_SWORD)) {
         return HOOK_CONTINUE;
     }
@@ -136,6 +213,21 @@ void on_damage_post(ModContext*, void* args, void*, void*) {
     if (g_masked != nullptr) {
         g_masked->SetAtMtrl(dCcD_MTRL_LIGHT);
         g_masked = nullptr;
+    }
+    // Light arrows hit as hard as the Light Sword. Arrows never recharge the meter.
+    if (g_arrowHit) {
+        g_arrowHit = false;
+        fopAc_ac_c* target = mods::arg<fopAc_ac_c*>(args, 0);
+        if (fopAcM_GetName(target) != fpcNm_E_MM_MT_e) {
+            int left = g_healthBefore - kArrowDamage;
+            if (left < 0) {
+                left = 0;
+            }
+            if (target->health > left) {
+                target->health = left;
+            }
+        }
+        return;
     }
     if (!g_swordHit) {
         return;
@@ -161,9 +253,9 @@ void on_damage_post(ModContext*, void* args, void*, void*) {
     if (removed <= 0) {
         return;
     }
-    // The armored Helmasaur uses a placeholder health (such as 2000), so count a hit
-    // on it as one normal slash. Every other enemy and boss stays proportional.
-    if (fopAcM_GetName(enemy) == fpcNm_E_MM_e && g_healthBefore >= 1000) {
+    // The Helmasaur's shell is its own object with 2000 placeholder health, so count
+    // a hit on it as one normal slash. Everything else stays proportional.
+    if (fopAcM_GetName(enemy) == fpcNm_E_MM_MT_e) {
         removed = 20;
     }
 
@@ -290,6 +382,15 @@ MOD_EXPORT ModResult mod_initialize(ModError*) {
     }
     if (result == MOD_OK) {
         result = mods::hook::add_post<DrawKanteraScreen>(on_meter_draw_post);
+    }
+    if (result == MOD_OK) {
+        result = mods::hook::add_post<SetBowModel>(on_bow_drawn_post);
+    }
+    if (result == MOD_OK) {
+        result = mods::hook::add_pre<UpperActionBow>(on_bow_action_pre);
+    }
+    if (result == MOD_OK) {
+        result = mods::hook::add_post<ArrowShooting>(on_arrow_shot_post);
     }
     if (result != MOD_OK) {
         svc_log->error(mod_ctx, "failed to install hooks");
