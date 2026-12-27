@@ -12,6 +12,11 @@
 #include "JSystem/J2DGraph/J2DGrafContext.h"
 #include "JSystem/J2DGraph/J2DScreen.h"
 #include "JSystem/J3DGraphAnimator/J3DModel.h"
+#include "JSystem/JKernel/JKRHeap.h"
+#include "JSystem/JKernel/JKRSolidHeap.h"
+#include "JSystem/JParticle/JPAEmitter.h"
+#include "JSystem/JParticle/JPAEmitterManager.h"
+#include "JSystem/JParticle/JPAResourceManager.h"
 #include "d/actor/d_a_alink.h"
 #include "d/actor/d_a_arrow.h"
 #include "d/d_cc_d.h"
@@ -20,9 +25,12 @@
 #include "d/d_kankyo.h"
 #include "d/d_meter2_draw.h"
 #include "d/d_pane_class.h"
+#include "d/d_particle.h"
 #include "d/d_stage.h"
 #include "f_op/f_op_actor_mng.h"
+#include "m_Do/m_Do_dvd_thread.h"
 #include "m_Do/m_Do_ext.h"
+#include "m_Do/m_Do_graphic.h"
 
 DEFINE_MOD();
 IMPORT_SERVICE(LogService, svc_log);
@@ -188,6 +196,244 @@ void on_link_draw_post(ModContext*, void* args, void*, void*) {
     }
 }
 
+// Light arrow effects. They live in the final battle's particle file, which the game
+// only loads there, so load it ourselves into a third effect slot.
+constexpr u8 kOurSlot = 2;
+constexpr u16 kHitEffects[] = {0x896F, 0x8970, 0x8971, 0x8972, 0x8973, 0x8974};
+constexpr u16 kChargeEffects[] = {0x8975, 0x8976, 0x8977, 0x8978};
+
+JPAResourceManager* g_fxRes = nullptr;
+mDoDvdThd_toMainRam_c* g_fxLoad = nullptr;
+int g_fxFile = 0;  // next particle file to look in; 256 = finished
+JPAResourceManager* g_resSlots[3] = {};
+JPAResourceManager** g_gameSlots = nullptr;
+
+struct HitEmitter {
+    JPABaseEmitter* emitter;
+    int timeLeft;
+};
+HitEmitter g_hitEmitters[36] = {};
+int g_nextHitEmitter = 0;
+JPABaseEmitter* g_chargeEmitters[4] = {};
+
+struct FlyingArrow {
+    bool active;
+    fpc_ProcID id;
+    const void* collider;
+    cXyz last;
+    csXyz angle;
+    int age;
+};
+FlyingArrow g_flying[6] = {};
+int g_nextFlying = 0;
+
+// Looks through the game's particle files, one at a time, for the light arrow effects.
+void load_arrow_effects() {
+    if (g_fxRes != nullptr || g_fxFile > 255) {
+        return;
+    }
+    if (g_fxLoad == nullptr) {
+        char path[40];
+        std::snprintf(path, sizeof(path), "/res/Particle/Pscene%03d.jpc", g_fxFile);
+        g_fxLoad = mDoDvdThd_toMainRam_c::create(path, 0, mDoExt_getArchiveHeap());
+        if (g_fxLoad == nullptr) {
+            ++g_fxFile;
+        }
+        return;
+    }
+    if (!g_fxLoad->sync()) {
+        return;
+    }
+    void* data = g_fxLoad->getMemAddress();
+    JKR_DELETE(g_fxLoad);
+    g_fxLoad = nullptr;
+    const int file = g_fxFile++;
+    if (data == nullptr) {
+        return;
+    }
+
+    JKRSolidHeap* heap = mDoExt_createSolidHeapFromGameToCurrent(0x100000, 0x20);
+    if (heap == nullptr) {
+        JKRFree(data);
+        return;
+    }
+    JPAResourceManager* res = JKR_NEW_ARGS (heap, 0) JPAResourceManager(data, heap);
+    mDoExt_restoreCurrentHeap();
+    if (res != nullptr && res->checkUserIndexDuplication(kHitEffects[0])) {
+        res->swapTexture(mDoGph_gInf_c::getFrameBufferTimg(), "dummy");
+        mDoExt_adjustSolidHeap(heap);
+        g_fxRes = res;
+        char line[64];
+        std::snprintf(line, sizeof(line), "SOLFX effects found in file %d", file);
+        svc_log->info(mod_ctx, line);
+    } else {
+        mDoExt_destroySolidHeap(heap);
+        JKRFree(data);
+    }
+}
+
+bool use_our_slot() {
+    JPAEmitterManager* manager = dPa_control_c::getEmitterManager();
+    if (g_fxRes == nullptr || manager == nullptr) {
+        return false;
+    }
+    if (manager->pResMgrAry != g_resSlots) {
+        g_gameSlots = manager->pResMgrAry;
+        g_resSlots[0] = g_gameSlots[0];
+        g_resSlots[1] = g_gameSlots[1];
+        g_resSlots[2] = g_fxRes;
+        manager->pResMgrAry = g_resSlots;
+        manager->ridMax = 3;
+    }
+    return true;
+}
+
+// Same drawing group the game would choose for this effect.
+u8 effect_group(u32 work) {
+    u8 group = 0;
+    if (work & 1) group = 0;
+    else if (work & 2) group = 1;
+    else if (work & 4) group = 2;
+    else if (work & 8) group = 3;
+    else if (work & 0x4000) group = 4;
+    else if (work & 0x8000) group = 5;
+    if (work & 0x10) {
+        if (group <= 3) group = group + 8;
+        else if (group == 4) group = 6;
+        else if (group == 5) group = 7;
+    }
+    if (work & 0x80) group = 13;
+    else if (work & 0x1000) group = 12;
+    else if (work & 0x2000) group = 14;
+    return group;
+}
+
+JPABaseEmitter* start_effect(u16 id, const cXyz& pos) {
+    if (!use_our_slot() || !g_fxRes->checkUserIndexDuplication(id)) {
+        return nullptr;
+    }
+    JGeometry::TVec3<f32> at(pos.x, pos.y, pos.z);
+    return dPa_control_c::getEmitterManager()->createSimpleEmitterID(
+        at, id, effect_group(g_fxRes->getResUserWork(id)), kOurSlot, nullptr, nullptr);
+}
+
+// The sun burst and shock where a light arrow lands.
+void light_burst(const cXyz& pos, const csXyz& angle) {
+    for (u16 id : kHitEffects) {
+        JPABaseEmitter* emitter = start_effect(id, pos);
+        if (emitter == nullptr) {
+            continue;
+        }
+        JGeometry::TVec3<s16> rotation(angle.x, angle.y, angle.z);
+        emitter->setGlobalRotation(rotation);
+        g_hitEmitters[g_nextHitEmitter] = {emitter, 60};
+        g_nextHitEmitter = (g_nextHitEmitter + 1) % 36;
+    }
+}
+
+void stop_charge_effects() {
+    for (JPABaseEmitter*& emitter : g_chargeEmitters) {
+        if (emitter != nullptr && emitter->mResMgrID == kOurSlot) {
+            emitter->quitImmortalEmitter();
+            emitter->becomeInvalidEmitter();
+        }
+        emitter = nullptr;
+    }
+}
+
+// The glow on the tip of a light arrow, nocked or flying.
+void charge_glow(daArrow_c* arrow) {
+    if (arrow->mpModel == nullptr) {
+        return;
+    }
+    const Vec tip = {0.0f, 0.0f, 90.0f};
+    cXyz pos;
+    mDoMtx_multVec(arrow->mpModel->getBaseTRMtx(), &tip, &pos);
+    for (int i = 0; i < 4; i++) {
+        if (g_chargeEmitters[i] == nullptr) {
+            g_chargeEmitters[i] = start_effect(kChargeEffects[i], pos);
+            if (g_chargeEmitters[i] != nullptr) {
+                g_chargeEmitters[i]->becomeImmortalEmitter();
+            }
+        } else {
+            g_chargeEmitters[i]->setGlobalTranslation(pos.x, pos.y, pos.z);
+        }
+    }
+}
+
+// Runs every frame.
+void update_arrow_effects(daAlink_c* link) {
+    // A new area deletes every effect, so forget ours.
+    static daAlink_c* lastLink = nullptr;
+    static char lastStage[9] = {};
+    const char* stage = dComIfGp_getStartStageName();
+    if (link != lastLink || std::strncmp(stage, lastStage, 8) != 0) {
+        lastLink = link;
+        std::strncpy(lastStage, stage, 8);
+        for (JPABaseEmitter*& emitter : g_chargeEmitters) emitter = nullptr;
+        for (HitEmitter& hit : g_hitEmitters) hit = {};
+        for (FlyingArrow& arrow : g_flying) arrow.active = false;
+    }
+
+    if (sol_usable(link)) {
+        load_arrow_effects();
+    }
+    if (g_fxRes == nullptr) {
+        return;
+    }
+    use_our_slot();
+
+    for (HitEmitter& hit : g_hitEmitters) {
+        if (hit.emitter != nullptr && --hit.timeLeft <= 0) {
+            if (hit.emitter->mResMgrID == kOurSlot) {
+                hit.emitter->becomeInvalidEmitter();
+            }
+            hit.emitter = nullptr;
+        }
+    }
+
+    daArrow_c* glowing = nullptr;
+    for (FlyingArrow& flying : g_flying) {
+        if (!flying.active) {
+            continue;
+        }
+        fopAc_ac_c* actor = fopAcM_SearchByID(flying.id);
+        // Gone, or stopped against something: it has landed.
+        if (actor == nullptr ||
+            (++flying.age > 2 && actor->current.pos.abs(flying.last) < 40.0f))
+        {
+            light_burst(actor != nullptr ? actor->current.pos : flying.last, flying.angle);
+            flying.active = false;
+            continue;
+        }
+        flying.last = actor->current.pos;
+        flying.angle = actor->shape_angle;
+        glowing = static_cast<daArrow_c*>(actor);
+    }
+
+    fopAc_ac_c* held = link->mItemAcKeep.getActor();
+    if (g_solBow && held != nullptr && fopAcM_GetName(held) == fpcNm_ARROW_e &&
+        (!get_bool(g_meterVar) || g_solCharge > 0))
+    {
+        glowing = static_cast<daArrow_c*>(held);
+    }
+    if (glowing != nullptr) {
+        charge_glow(glowing);
+    } else {
+        stop_charge_effects();
+    }
+}
+
+// An enemy was struck: burst at the exact point.
+void burst_on_hit(dCcD_GObjInf* collider) {
+    for (FlyingArrow& flying : g_flying) {
+        if (flying.active && flying.collider == static_cast<const void*>(collider)) {
+            light_burst(*collider->GetAtHitPosP(), flying.angle);
+            flying.active = false;
+        }
+    }
+}
+
 // Runs every frame. When the bow is newly taken out, Sol on gives the light bow.
 void track_bow(daAlink_c* link) {
     static bool bowWasOut = false;
@@ -224,6 +470,7 @@ void on_light_sword_check_post(ModContext*, void* args, void*, void*) {
     daAlink_c* link = mods::arg<daAlink_c*>(args, 0);
     g_forced = false;
     track_bow(link);
+    update_arrow_effects(link);
 
     // The game has already turned it on.
     if (link->checkNoResetFlg3(daPy_py_c::FLG3_UNK_100000) || !sol_usable(link)) {
@@ -309,6 +556,9 @@ void on_arrow_shot_post(ModContext*, void* args, void*, void*) {
     }
     arrow->field_0x688.SetAtMtrl(dCcD_MTRL_LIGHT);
     use_light_arrow_model(arrow);
+    g_flying[g_nextFlying] = {true, fopAcM_GetID(arrow), collider, arrow->current.pos,
+                              arrow->shape_angle, 0};
+    g_nextFlying = (g_nextFlying + 1) % 6;
     g_solArrows[g_nextArrow] = collider;
     g_nextArrow = (g_nextArrow + 1) % 6;
 }
@@ -327,6 +577,7 @@ HookAction on_damage_pre(ModContext*, void* args, void*, void*) {
     for (const void* slot : g_solArrows) {
         if (slot == static_cast<const void*>(collider)) {
             g_arrowHit = true;
+            burst_on_hit(collider);
             g_healthBefore = enemy->health;
             return HOOK_CONTINUE;
         }
@@ -558,6 +809,15 @@ MOD_EXPORT ModResult mod_update(ModError*) {
 }
 
 MOD_EXPORT ModResult mod_shutdown(ModError*) {
+    // Give the game its own effect slots back.
+    JPAEmitterManager* manager = dPa_control_c::getEmitterManager();
+    if (manager != nullptr && manager->pResMgrAry == g_resSlots) {
+        manager->forceDeleteAllEmitter();
+        g_gameSlots[0] = g_resSlots[0];
+        g_gameSlots[1] = g_resSlots[1];
+        manager->pResMgrAry = g_gameSlots;
+        manager->ridMax = 2;
+    }
     return MOD_OK;
 }
 
