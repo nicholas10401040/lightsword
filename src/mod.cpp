@@ -27,6 +27,7 @@
 #include "d/actor/d_a_alink.h"
 #include "d/actor/d_a_arrow.h"
 #include "d/actor/d_a_b_gnd.h"
+#include "d/actor/d_a_obj_master_sword.h"
 #include "d/d_cc_d.h"
 #include "d/d_cc_uty.h"
 #include "d/d_com_inf_game.h"
@@ -63,11 +64,17 @@ DEFINE_HOOK(&daAlink_c::commonBottleDrink, BottleDrink);
 DEFINE_HOOK(&daAlink_c::setBottleModel, BottleModel);
 DEFINE_HOOK(&daPy_py_c::checkMasterSwordEquip, MasterSwordCheck);
 DEFINE_HOOK(item_func_BOW, GetBow);
+DEFINE_HOOK(item_func_WOOD_SHIELD, GetWallShield);
 DEFINE_HOOK(&dMeter2Info_c::readItemTexture, ItemIcon);
 DEFINE_HOOK(&dMenu_Collect2D_c::cursorPosSet, CollectCursor);
+DEFINE_HOOK(&dMenu_Collect2D_c::setItemNameString, CollectName);
+DEFINE_HOOK(&daItemBase_c::DrawBase, ItemDraw);
+DEFINE_HOOK(mDoExt_modelUpdateDL, ModelDraw);
 DEFINE_HOOK(&dMeter2Draw_c::drawKanteraScreen, DrawKanteraScreen);
 
 namespace {
+
+bool early_sword_name();
 
 // Full meter, in enemy health points (about 30 normal Master Sword slashes).
 constexpr int kSolMax = 600;
@@ -84,6 +91,7 @@ ConfigVarHandle g_bowLockVar = 0;
 ConfigVarHandle g_potionVar = 0;
 ConfigVarHandle g_earlySwordVar = 0;
 ConfigVarHandle g_earlyBowVar = 0;
+ConfigVarHandle g_earlyShieldVar = 0;
 ConfigVarHandle g_beatenVar = 0;  // not shown: set when Ganondorf falls
 
 bool g_solOn = false;      // Sol switched on
@@ -119,10 +127,15 @@ bool early_sword() {
            !dComIfGs_isCollectSword(COLLECT_MASTER_SWORD);
 }
 
+// The Master Sword in hand, real or stood in for by the Ordon sword.
+bool master_in_hand(daAlink_c* link) {
+    return early_sword() || link->checkMasterSwordEquip();
+}
+
 // The Master Sword can carry Sol: it is owned, and the options allow it.
 bool sword_path() {
     if (get_bool(g_earlySwordVar) && !dComIfGs_isCollectSword(COLLECT_MASTER_SWORD)) {
-        return dComIfGs_isCollectSword(COLLECT_ORDON_SWORD);
+        return early_sword() || dComIfGs_isCollectSword(COLLECT_ORDON_SWORD);
     }
     if (!dComIfGs_isCollectSword(COLLECT_MASTER_SWORD)) {
         return false;
@@ -146,7 +159,7 @@ bool sol_available(daAlink_c* link) {
 
 // Only the Master Sword takes Sol itself.
 bool sol_usable(daAlink_c* link) {
-    if (link->checkWolf() || !sword_path() || !link->checkMasterSwordEquip()) {
+    if (link->checkWolf() || !sword_path() || !master_in_hand(link)) {
         return false;
     }
     return !dComIfGs_isCollectSword(COLLECT_LIGHT_SWORD) ||
@@ -744,6 +757,8 @@ void track_bow(daAlink_c* link) {
 }
 
 void give_early_bow();
+void give_early_shield();
+void find_grove_sword();
 
 void on_light_sword_check_post(ModContext*, void* args, void*, void*) {
     daAlink_c* link = mods::arg<daAlink_c*>(args, 0);
@@ -761,6 +776,8 @@ void on_light_sword_check_post(ModContext*, void* args, void*, void*) {
         g_solOn = true;
     }
     give_early_bow();
+    give_early_shield();
+    find_grove_sword();
     track_bow(link);
     update_arrow_effects(link);
 
@@ -856,7 +873,15 @@ void on_arrow_shot_post(ModContext*, void* args, void*, void*) {
     g_nextArrow = (g_nextArrow + 1) % 6;
 }
 
+// While a hit is being worked out, let the early sword read as the Master Sword in
+// the save too. Parts of the game check that directly, which the check hook misses.
+bool g_swordSwapped = false;
+
 HookAction on_damage_pre(ModContext*, void* args, void*, void*) {
+    if (early_sword()) {
+        dComIfGs_setSelectEquipSword(dItemNo_MASTER_SWORD_e);
+        g_swordSwapped = true;
+    }
     fopAc_ac_c* enemy = mods::arg<fopAc_ac_c*>(args, 0);
     dCcU_AtInfo* info = mods::arg<dCcU_AtInfo*>(args, 1);
     g_masked = nullptr;
@@ -890,6 +915,10 @@ HookAction on_damage_pre(ModContext*, void* args, void*, void*) {
 }
 
 void on_damage_post(ModContext*, void* args, void*, void*) {
+    if (g_swordSwapped) {
+        dComIfGs_setSelectEquipSword(dItemNo_SWORD_e);
+        g_swordSwapped = false;
+    }
     if (g_masked != nullptr) {
         g_masked->SetAtMtrl(dCcD_MTRL_LIGHT);
         g_masked = nullptr;
@@ -919,7 +948,7 @@ void on_damage_post(ModContext*, void* args, void*, void*) {
     daAlink_c* link = static_cast<daAlink_c*>(dComIfGp_getPlayer(0));
     // Any Master Sword hit fills the meter while Sol is off.
     if (!limited() || link == nullptr || !sol_available(link) ||
-        !link->checkMasterSwordEquip())
+        !master_in_hand(link))
     {
         return;
     }
@@ -1052,8 +1081,6 @@ bool sword_text(ModContext*, const MessageOverrideContext*, MessageTextData* out
 
 void register_sword_text() {
     add_text(dItemNo_SWORD_e + 0x65, sword_text, "You got the Master Sword!");
-    add_text(dItemNo_SWORD_e + 0x165, sword_text, "Master Sword");
-    add_text(dItemNo_SWORD_e + 0x265, sword_text, "The blade that carries Sol.");
 }
 
 // Master Sword icon wherever the game asks for the Ordon sword's.
@@ -1062,6 +1089,170 @@ HookAction on_item_icon_pre(ModContext*, void* args, void*, void*) {
     if (item == dItemNo_SWORD_e && early_sword_name()) {
         item = dItemNo_MASTER_SWORD_e;
     }
+    return HOOK_CONTINUE;
+}
+
+// Point the Ordon sword's slot at the game's own Master Sword name and description.
+HookAction on_collect_name_pre(ModContext*, void* args, void*, void*) {
+    dMenu_Collect2D_c* menu = mods::arg<dMenu_Collect2D_c*>(args, 0);
+    // 0x18D is the Ordon sword's name, 0x18E the Master Sword's; descriptions are +0x100.
+    if (early_sword_name() && menu->field_0x184[3][0] == 0x18D) {
+        menu->field_0x184[3][0] = dItemNo_MASTER_SWORD_e + 0x165;
+        menu->field_0x1d8[3][0] = dItemNo_MASTER_SWORD_e + 0x265;
+    }
+    return HOOK_CONTINUE;
+}
+
+// Draw the sword lying in Link's house as the sheathed Master Sword, using Link's own models.
+HookAction on_item_draw_pre(ModContext*, void* args, void* retval, void*) {
+    daItemBase_c* item = mods::arg<daItemBase_c*>(args, 0);
+    if (fopAcM_GetProfName(item) != fpcNm_Obj_Sword_e || !early_sword_name()) {
+        return HOOK_CONTINUE;
+    }
+    daAlink_c* link = static_cast<daAlink_c*>(daPy_getPlayerActorClass());
+    if (link == nullptr || link->mpSwMModel == nullptr || link->mpSwMSheathModel == nullptr ||
+        item->mpModel == nullptr)
+    {
+        return HOOK_CONTINUE;
+    }
+
+    // Lay the new model along the longest side of the one it replaces, flat side on its thinnest.
+    J3DJoint* joint = item->mpModel->getModelData()->getJointNodePointer(0);
+    const Vec lo = *joint->getMin();
+    const Vec hi = *joint->getMax();
+    const float size[3] = {hi.x - lo.x, hi.y - lo.y, hi.z - lo.z};
+    int longest = 0;
+    int shortest = 0;
+    for (int i = 1; i < 3; i++) {
+        if (size[i] > size[longest]) longest = i;
+        if (size[i] < size[shortest]) shortest = i;
+    }
+    if (longest == shortest) {
+        return HOOK_CONTINUE;
+    }
+    float u[3] = {0.0f, 0.0f, 0.0f};
+    float w[3] = {0.0f, 0.0f, 0.0f};
+    u[longest] = 1.0f;
+    w[shortest] = 1.0f;
+    const float v[3] = {u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2],
+        u[0] * w[1] - u[1] * w[0]};
+
+    // In sheath space the sword starts at p0, points along d and is thin along Y.
+    const float c = cM_scos(cM_deg2s(33.1f));
+    const float n = cM_ssin(cM_deg2s(33.1f));
+    const float d[3] = {c, 0.0f, -n};
+    const float y[3] = {0.0f, 1.0f, 0.0f};
+    const float e[3] = {n, 0.0f, c};  // d x Y
+    const float p0[3] = {-18.5f, 0.14f, 12.2f};
+    const float mid[3] = {p0[0] + d[0] * 48.0f, p0[1], p0[2] + d[2] * 48.0f};
+    const float center[3] = {
+        (lo.x + hi.x) * 0.5f, (lo.y + hi.y) * 0.5f, (lo.z + hi.z) * 0.5f};
+
+    Mtx fit;
+    for (int r = 0; r < 3; r++) {
+        for (int k = 0; k < 3; k++) {
+            fit[r][k] = u[r] * d[k] + w[r] * y[k] + v[r] * e[k];
+        }
+        fit[r][3] = center[r] - (fit[r][0] * mid[0] + fit[r][1] * mid[1] + fit[r][2] * mid[2]);
+    }
+
+    mDoMtx_stack_c::copy(item->mpModel->getBaseTRMtx());
+    mDoMtx_stack_c::concat(fit);
+    link->mpSwMSheathModel->setBaseTRMtx(mDoMtx_stack_c::get());
+    mDoMtx_stack_c::transM(p0[0], p0[1], p0[2]);
+    mDoMtx_stack_c::XYZrotM(0, cM_deg2s(33.1f), 0);
+    link->mpSwMModel->setBaseTRMtx(mDoMtx_stack_c::get());
+    link->mpSwMModel->getModelData()->getMaterialNodePointer(0)->getShape()->hide();
+
+    g_env_light.settingTevStruct(0, &item->current.pos, &item->tevStr);
+    g_env_light.setLightTevColorType_MAJI(link->mpSwMSheathModel, &item->tevStr);
+    g_env_light.setLightTevColorType_MAJI(link->mpSwMModel, &item->tevStr);
+    dComIfGd_setListDark();
+    mDoExt_modelUpdateDL(link->mpSwMSheathModel);
+    mDoExt_modelUpdateDL(link->mpSwMModel);
+    dComIfGd_setList();
+
+    if (retval != nullptr) {
+        *static_cast<int*>(retval) = 1;
+    }
+    return HOOK_SKIP_ORIGINAL;
+}
+
+// The sword in the Sacred Grove pedestal, noted each frame so its draw can be swapped.
+J3DModel* g_grovePlaced = nullptr;
+daObjMasterSword_c* g_groveSword = nullptr;
+
+void find_grove_sword() {
+    g_groveSword = nullptr;
+    g_grovePlaced = nullptr;
+    if (!early_sword_name()) {
+        return;
+    }
+    g_groveSword =
+        static_cast<daObjMasterSword_c*>(fopAcM_SearchByName(fpcNm_Obj_MasterSword_e));
+    if (g_groveSword != nullptr) {
+        g_grovePlaced = g_groveSword->mpModel;
+    }
+}
+
+// Draw Link's Ordon blade in place of the pedestal's Master Sword.
+HookAction on_model_draw_pre(ModContext*, void* args, void*, void*) {
+    J3DModel*& model = mods::arg_ref<J3DModel*>(args, 0);
+    if (g_grovePlaced == nullptr || model != g_grovePlaced || !early_sword_name()) {
+        return HOOK_CONTINUE;
+    }
+    daAlink_c* link = static_cast<daAlink_c*>(daPy_getPlayerActorClass());
+    if (link == nullptr || link->mpSwAModel == nullptr) {
+        return HOOK_CONTINUE;
+    }
+
+    J3DJoint* there = model->getModelData()->getJointNodePointer(0);
+    J3DJoint* mine = link->mpSwAModel->getModelData()->getJointNodePointer(0);
+    const Vec lo = *there->getMin();
+    const Vec hi = *there->getMax();
+    const Vec from_lo = *mine->getMin();
+    const Vec from_hi = *mine->getMax();
+    const float size[3] = {hi.x - lo.x, hi.y - lo.y, hi.z - lo.z};
+    int longest = 0;
+    int shortest = 0;
+    for (int i = 1; i < 3; i++) {
+        if (size[i] > size[longest]) longest = i;
+        if (size[i] < size[shortest]) shortest = i;
+    }
+    if (longest == shortest) {
+        return HOOK_CONTINUE;
+    }
+
+    // The blade goes into the stone, so point the tip whichever way is down.
+    const MtxP base = model->getBaseTRMtx();
+    const float sign = base[1][longest] > 0.0f ? -1.0f : 1.0f;
+    float u[3] = {0.0f, 0.0f, 0.0f};
+    float w[3] = {0.0f, 0.0f, 0.0f};
+    u[longest] = sign;
+    w[shortest] = 1.0f;
+    const float v[3] = {u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2],
+        u[0] * w[1] - u[1] * w[0]};
+
+    // Link's sword runs along +X and is thinnest along Y. Line the two hilt ends up.
+    const float from[3] = {from_lo.x, (from_lo.y + from_hi.y) * 0.5f, (from_lo.z + from_hi.z) * 0.5f};
+    float to[3] = {(lo.x + hi.x) * 0.5f, (lo.y + hi.y) * 0.5f, (lo.z + hi.z) * 0.5f};
+    const float low[3] = {lo.x, lo.y, lo.z};
+    const float high[3] = {hi.x, hi.y, hi.z};
+    to[longest] = sign > 0.0f ? low[longest] : high[longest];
+
+    Mtx fit;
+    for (int r = 0; r < 3; r++) {
+        fit[r][0] = u[r];
+        fit[r][1] = w[r];
+        fit[r][2] = v[r];
+        fit[r][3] = to[r] - (u[r] * from[0] + w[r] * from[1] + v[r] * from[2]);
+    }
+    mDoMtx_stack_c::copy(base);
+    mDoMtx_stack_c::concat(fit);
+    link->mpSwAModel->setBaseTRMtx(mDoMtx_stack_c::get());
+    link->mpSwAModel->getModelData()->getMaterialNodePointer(0)->getShape()->show();
+    g_env_light.setLightTevColorType_MAJI(link->mpSwAModel, &g_groveSword->tevStr);
+    model = link->mpSwAModel;
     return HOOK_CONTINUE;
 }
 
@@ -1097,6 +1288,24 @@ void give_early_bow() {
     dComIfGs_setArrowMax(30);
     dComIfGs_setArrowNum(30);
     dComIfGs_onItemFirstBit(dItemNo_BOW_e);  // lets enemies drop arrows
+}
+
+// Early Hylian shield, added on top of the story shields.
+void give_early_shield() {
+    if (!get_bool(g_earlyShieldVar) || dComIfGs_isItemFirstBit(dItemNo_HYLIA_SHIELD_e) ||
+        dComIfGp_event_runCheck())
+    {
+        return;
+    }
+    dComIfGs_onItemFirstBit(dItemNo_HYLIA_SHIELD_e);
+    dMeter2Info_setShield(dItemNo_HYLIA_SHIELD_e, false);
+}
+
+// Knocking the Ordon shield off the wall equips it; put the Hylian shield back.
+void on_get_wall_shield_post(ModContext*, void*, void*, void*) {
+    if (get_bool(g_earlyShieldVar) && dComIfGs_isItemFirstBit(dItemNo_HYLIA_SHIELD_e)) {
+        dMeter2Info_setShield(dItemNo_HYLIA_SHIELD_e, false);
+    }
 }
 
 // With the bow already given, its dungeon chest holds 30 arrows instead.
@@ -1228,7 +1437,8 @@ MOD_EXPORT ModResult mod_initialize(ModError*) {
         register_toggle("magic_potion", false, g_potionVar) != MOD_OK ||
         register_toggle("game_beaten", false, g_beatenVar) != MOD_OK ||
         register_toggle("early_master_sword", false, g_earlySwordVar) != MOD_OK ||
-        register_toggle("early_bow", false, g_earlyBowVar) != MOD_OK)
+        register_toggle("early_bow", false, g_earlyBowVar) != MOD_OK ||
+        register_toggle("early_hylian_shield", false, g_earlyShieldVar) != MOD_OK)
     {
         svc_log->error(mod_ctx, "failed to register settings");
         return MOD_ERROR;
@@ -1284,6 +1494,20 @@ MOD_EXPORT ModResult mod_initialize(ModError*) {
         result = mods::hook::add_post<CollectCursor>(on_collect_cursor_post);
     }
     svc_item->set_check_resolver(mod_ctx, nullptr, bow_chest, nullptr, nullptr);
+    if (result == MOD_OK) {
+        result = mods::hook::add_post<GetWallShield>(on_get_wall_shield_post);
+    }
+    if (result == MOD_OK) {
+        result = mods::hook::add_pre<CollectName>(on_collect_name_pre);
+    }
+    // Cosmetic only, so a failure here must not stop the rest of the mod loading.
+    if (mods::hook::add_pre<ItemDraw>(on_item_draw_pre) != MOD_OK) {
+        svc_log->error(mod_ctx, "couch sword hook failed");
+    }
+    // Cosmetic only as well.
+    if (mods::hook::add_pre<ModelDraw>(on_model_draw_pre) != MOD_OK) {
+        svc_log->error(mod_ctx, "grove sword hook failed");
+    }
     register_magic_text();
     register_sword_text();
     if (result != MOD_OK) {
@@ -1313,6 +1537,9 @@ MOD_EXPORT ModResult mod_initialize(ModError*) {
             "The Ordon sword looks and hits like it until you earn the real one.", g_earlySwordVar);
         add_toggle(pane, "Early hero's bow",
             "Get the bow at the start of the game. Back up your save: it stays.", g_earlyBowVar);
+        add_toggle(pane, "Early Hylian shield",
+            "Get the Hylian shield at the start of the game. Back up your save: it stays.",
+            g_earlyShieldVar);
         return MOD_OK;
     };
     return svc_ui->register_mods_panel(mod_ctx, &panel);
