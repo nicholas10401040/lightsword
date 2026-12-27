@@ -1,0 +1,20 @@
+name: Get button code
+on:
+  push:
+    paths: ['.github/workflows/peek3.yml']
+jobs:
+  peek:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          git clone --depth 1 --branch v2.0.3 https://github.com/TwilitRealm/dusklight.git d
+          cd d
+          git submodule update --init --depth 1 extern/aurora
+          mkdir ../out
+          cp --parents src/dusk/game_combos.cpp src/m_Do/m_Do_controller_pad.cpp ../out/
+          cp -r --parents extern/aurora/lib/dolphin/pad ../out/ || true
+          grep -rnE "PAD_BUTTON_X|PADRead" src extern/aurora/lib > ../out/search.txt || true
+      - uses: actions/upload-artifact@v7
+        with:
+          name: button-code
+          path: out/
