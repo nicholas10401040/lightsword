@@ -98,6 +98,34 @@ int g_nextModel = 0;
 bool g_zeldaTried = false;
 J3DModel* g_linkBow = nullptr;  // Link's own bow while ours is being drawn
 
+// Zelda's bow animations: 0xB bends the string back, 0xC lets it go.
+mDoExt_bckAnm g_drawAnm;
+mDoExt_bckAnm g_releaseAnm;
+bool g_stringAnm = false;
+bool g_stringPulled = false;
+float g_stringFrame = 1000.0f;
+
+bool init_bow_anm(mDoExt_bckAnm& anm, int resource) {
+    J3DAnmTransform* bck = static_cast<J3DAnmTransform*>(dComIfG_getObjectRes("HoZelda", resource));
+    return bck != nullptr && anm.init(bck, 1, 0, 1.0f, 0, -1, false);
+}
+
+// The string is pulled while an arrow is nocked, and springs back after the shot.
+void pose_zelda_bow(daAlink_c* link) {
+    if (!g_stringAnm) {
+        return;
+    }
+    const bool pulled = link->mItemAcKeep.getActor() != nullptr;
+    if (pulled != g_stringPulled) {
+        g_stringPulled = pulled;
+        g_stringFrame = 0.0f;
+    }
+    mDoExt_bckAnm& anm = pulled ? g_drawAnm : g_releaseAnm;
+    const float last = anm.getBckAnm()->getFrameMax() - 0.001f;
+    g_stringFrame = g_stringFrame + 1.0f < last ? g_stringFrame + 1.0f : last;
+    anm.entry(g_zeldaBow->getModelData(), g_stringFrame);
+}
+
 J3DModel* make_model(int resource) {
     J3DModelData* data = static_cast<J3DModelData*>(dComIfG_getObjectRes("HoZelda", resource));
     return data != nullptr ? mDoExt_J3DModel__create(data, 0x80000, 0x11000084) : nullptr;
@@ -114,13 +142,14 @@ void load_zelda_models() {
         for (J3DModel*& model : g_lightArrows) {
             model = make_model(0x1f);
         }
+        g_stringAnm = init_bow_anm(g_drawAnm, 0xB) && init_bow_anm(g_releaseAnm, 0xC);
         mDoExt_restoreCurrentHeap();
         mDoExt_adjustSolidHeap(g_zeldaHeap);
     }
     char line[96];
-    std::snprintf(line, sizeof(line), "SOLLOOK heap=%d bow=%d arrow=%d",
+    std::snprintf(line, sizeof(line), "SOLLOOK heap=%d bow=%d arrow=%d string=%d",
         static_cast<int>(g_zeldaHeap != nullptr), static_cast<int>(g_zeldaBow != nullptr),
-        static_cast<int>(g_lightArrows[0] != nullptr));
+        static_cast<int>(g_lightArrows[0] != nullptr), static_cast<int>(g_stringAnm));
     svc_log->info(mod_ctx, line);
 }
 
@@ -143,6 +172,7 @@ HookAction on_link_draw_pre(ModContext*, void* args, void*, void*) {
                         link->mEquipItem == dItemNo_BOMB_ARROW_e;
     if (g_solBow && bowOut && g_zeldaBow != nullptr && link->mHeldItemModel != nullptr) {
         g_zeldaBow->setBaseTRMtx(link->mHeldItemModel->getBaseTRMtx());
+        pose_zelda_bow(link);
         g_zeldaBow->calc();
         g_env_light.setLightTevColorType_MAJI(g_zeldaBow, &link->tevStr);
         g_linkBow = link->mHeldItemModel;
