@@ -10,6 +10,9 @@
 #include "mods/svc/ui.h"
 
 #include "JSystem/J2DGraph/J2DGrafContext.h"
+#include "Z2AudioLib/Z2AudioMgr.h"
+#include "Z2AudioLib/Z2SceneMgr.h"
+#include "Z2AudioLib/Z2SeMgr.h"
 #include "JSystem/J2DGraph/J2DScreen.h"
 #include "JSystem/J3DGraphAnimator/J3DModel.h"
 #include "JSystem/JKernel/JKRExpHeap.h"
@@ -29,6 +32,8 @@
 #include "d/d_particle.h"
 #include "d/d_stage.h"
 #include "f_op/f_op_actor_mng.h"
+#include "f_pc/f_pc_pause.h"
+#include "m_Do/m_Do_audio.h"
 #include "m_Do/m_Do_dvd_thread.h"
 #include "m_Do/m_Do_ext.h"
 #include "m_Do/m_Do_graphic.h"
@@ -230,8 +235,18 @@ int g_nextFlying = 0;
 
 // Looks through the game's particle files, one at a time, for the light arrow effects.
 void load_arrow_effects() {
-    if (g_fxRes != nullptr || g_fxFile > 255) {
+    // Prefer a file that has both the arrow and the shock effects.
+    static int arrowOnly = -1;
+    static bool settle = false;
+    if (g_fxRes != nullptr) {
         return;
+    }
+    if (g_fxFile > 255) {
+        if (arrowOnly < 0 || settle) {
+            return;
+        }
+        settle = true;
+        g_fxFile = arrowOnly;
     }
     if (g_fxLoad == nullptr) {
         char path[40];
@@ -260,12 +275,18 @@ void load_arrow_effects() {
     }
     JPAResourceManager* res = JKR_NEW_ARGS (heap, 0) JPAResourceManager(data, heap);
     mDoExt_restoreCurrentHeap();
-    if (res != nullptr && res->checkUserIndexDuplication(kHitEffects[0])) {
+    const bool arrow = res != nullptr && res->checkUserIndexDuplication(kHitEffects[0]);
+    const bool shock = arrow && res->checkUserIndexDuplication(0x8B95);
+    if (arrow && !shock && arrowOnly < 0) {
+        arrowOnly = file;
+    }
+    if (arrow && (shock || settle)) {
         res->swapTexture(mDoGph_gInf_c::getFrameBufferTimg(), "dummy");
         mDoExt_adjustSolidHeap(heap);
         g_fxRes = res;
         char line[64];
-        std::snprintf(line, sizeof(line), "SOLFX effects found in file %d", file);
+        std::snprintf(line, sizeof(line), "SOLFX effects file %d shock=%d", file,
+            static_cast<int>(shock));
         svc_log->info(mod_ctx, line);
     } else {
         mDoExt_destroySolidHeap(heap);
@@ -318,8 +339,134 @@ JPABaseEmitter* start_effect(u16 id, const cXyz& pos) {
         at, id, effect_group(g_fxRes->getResUserWork(id)), kOurSlot, nullptr, nullptr);
 }
 
-// The sun burst and shock where a light arrow lands.
+// Zelda's arrow sounds are in the final battle's sound banks, so load those too.
+void load_arrow_sounds() {
+    // The audio manager is the scene manager; Z2GetSceneMgr() is empty inside a mod.
+    Z2AudioMgr* audio = Z2AudioMgr::getInterface();
+    if (audio != nullptr) {
+        Z2SceneMgr* scene = static_cast<Z2SceneMgr*>(audio);
+        const bool first = scene->loadSeWave(0x8C);
+        const bool second = scene->loadSeWave(0x63);
+        char line[64];
+        std::snprintf(line, sizeof(line), "SOLSND load %d %d",
+            static_cast<int>(first), static_cast<int>(second));
+        svc_log->info(mod_ctx, line);
+    }
+}
+
+void play_sound(u32 id, const cXyz& pos, s8 reverb) {
+    // The sound keeps reading its position after this returns, so keep it alive.
+    static cXyz positions[8];
+    static int next = 0;
+    positions[next] = pos;
+    mDoAud_seStart(id, &positions[next], 0, reverb);
+    next = (next + 1) % 8;
+}
+
+// Ganondorf's electric shock, on whatever a light arrow hits.
+constexpr u16 kShockEffects[] = {0x8B95, 0x8B96, 0x8B97};
+constexpr int kShockFrames = 75;
+
+struct Shock {
+    int timeLeft;
+    fpc_ProcID id;
+    bool stunned;
+    cXyz pos;
+    JPABaseEmitter* emitters[3];
+};
+Shock g_shocks[4] = {};
+
+void end_shock(Shock& shock) {
+    if (shock.stunned) {
+        fopAc_ac_c* enemy = fopAcM_SearchByID(shock.id);
+        if (enemy != nullptr) {
+            fpcPause_Disable(enemy, 1);
+        }
+        shock.stunned = false;
+    }
+    for (JPABaseEmitter*& emitter : shock.emitters) {
+        if (emitter != nullptr && emitter->mResMgrID == kOurSlot) {
+            emitter->quitImmortalEmitter();
+            emitter->becomeInvalidEmitter();
+        }
+        emitter = nullptr;
+    }
+    shock.timeLeft = 0;
+}
+
+cXyz body_center(fopAc_ac_c* actor) {
+    cXyz center;
+    center.x = (actor->current.pos.x + actor->eyePos.x) * 0.5f;
+    center.y = (actor->current.pos.y + actor->eyePos.y) * 0.5f;
+    center.z = (actor->current.pos.z + actor->eyePos.z) * 0.5f;
+    return center;
+}
+
+// Electricity plus a short stun. A deadly hit dies when the stun ends.
+void start_shock(fopAc_ac_c* enemy) {
+    if (fopAcM_GetGroup(enemy) != fopAc_ENEMY_e) {
+        return;
+    }
+    const fpc_ProcID id = fopAcM_GetID(enemy);
+    Shock* slot = &g_shocks[0];
+    for (Shock& shock : g_shocks) {
+        if (shock.timeLeft > 0 && shock.id == id) {
+            shock.timeLeft = kShockFrames;
+            return;
+        }
+        if (shock.timeLeft < slot->timeLeft) {
+            slot = &shock;
+        }
+    }
+    end_shock(*slot);
+
+    // Boss and mini-boss rooms (names like D_MN05A) are never frozen.
+    const char* stage = dComIfGp_getStartStageName();
+    const bool bossRoom = std::strncmp(stage, "D_MN", 4) == 0 && std::strlen(stage) > 6;
+
+    slot->timeLeft = kShockFrames;
+    slot->id = id;
+    slot->pos = body_center(enemy);
+    slot->stunned = !bossRoom;
+    if (slot->stunned) {
+        fpcPause_Enable(enemy, 1);
+    }
+}
+
+void update_shocks(daAlink_c* link) {
+    const s8 reverb = dComIfGp_getReverb(fopAcM_GetRoomNo(link));
+    for (Shock& shock : g_shocks) {
+        if (shock.timeLeft <= 0) {
+            continue;
+        }
+        if (--shock.timeLeft == 0) {
+            end_shock(shock);
+            continue;
+        }
+        fopAc_ac_c* enemy = fopAcM_SearchByID(shock.id);
+        if (enemy != nullptr) {
+            shock.pos = body_center(enemy);
+        }
+        for (int i = 0; i < 3; i++) {
+            if (shock.emitters[i] == nullptr) {
+                shock.emitters[i] = start_effect(kShockEffects[i], shock.pos);
+                if (shock.emitters[i] != nullptr) {
+                    shock.emitters[i]->becomeImmortalEmitter();
+                }
+            } else {
+                shock.emitters[i]->setGlobalTranslation(shock.pos.x, shock.pos.y, shock.pos.z);
+            }
+        }
+        mDoAud_seStartLevel(Z2SE_EN_GND_DENKIBIRI, &shock.pos, 0, reverb);
+    }
+}
+
+// The sun burst where a light arrow lands.
 void light_burst(const cXyz& pos, const csXyz& angle) {
+    daAlink_c* link = static_cast<daAlink_c*>(dComIfGp_getPlayer(0));
+    if (link != nullptr) {
+        play_sound(Z2SE_ZELDA_ARROW_HIT, pos, dComIfGp_getReverb(fopAcM_GetRoomNo(link)));
+    }
     for (u16 id : kHitEffects) {
         JPABaseEmitter* emitter = start_effect(id, pos);
         if (emitter == nullptr) {
@@ -374,11 +521,35 @@ void update_arrow_effects(daAlink_c* link) {
         for (JPABaseEmitter*& emitter : g_chargeEmitters) emitter = nullptr;
         for (HitEmitter& hit : g_hitEmitters) hit = {};
         for (FlyingArrow& arrow : g_flying) arrow.active = false;
+        for (Shock& shock : g_shocks) shock = {};
+        if (sol_usable(link)) load_arrow_sounds();
     }
 
+    static bool soundsLoaded = false;
     if (sol_usable(link)) {
         load_arrow_effects();
+        if (!soundsLoaded) {
+            soundsLoaded = true;
+            load_arrow_sounds();
+        }
     }
+    update_shocks(link);
+
+    // Draw and hold sounds while a light arrow is nocked.
+    static bool wasNocked = false;
+    static cXyz bowPos;
+    fopAc_ac_c* nocked = link->mItemAcKeep.getActor();
+    const bool isNocked =
+        g_solBow && nocked != nullptr && fopAcM_GetName(nocked) == fpcNm_ARROW_e;
+    if (isNocked) {
+        bowPos = link->current.pos;
+        const s8 reverb = dComIfGp_getReverb(fopAcM_GetRoomNo(link));
+        if (!wasNocked) {
+            mDoAud_seStart(Z2SE_ZELDA_ARROW_DRAW, &bowPos, 0, reverb);
+        }
+        mDoAud_seStartLevel(Z2SE_ZELDA_ARROW_READY, &bowPos, 0, reverb);
+    }
+    wasNocked = isNocked;
     if (g_fxRes == nullptr) {
         return;
     }
@@ -557,6 +728,8 @@ void on_arrow_shot_post(ModContext*, void* args, void*, void*) {
     }
     arrow->field_0x688.SetAtMtrl(dCcD_MTRL_LIGHT);
     use_light_arrow_model(arrow);
+    play_sound(Z2SE_ZELDA_ARROW_SHOT, arrow->current.pos,
+        dComIfGp_getReverb(fopAcM_GetRoomNo(link)));
     g_flying[g_nextFlying] = {true, fopAcM_GetID(arrow), collider, arrow->current.pos,
                               arrow->shape_angle, 0};
     g_nextFlying = (g_nextFlying + 1) % 6;
@@ -614,6 +787,7 @@ void on_damage_post(ModContext*, void* args, void*, void*) {
             if (target->health > left) {
                 target->health = left;
             }
+            start_shock(target);
         }
         return;
     }
@@ -810,6 +984,7 @@ MOD_EXPORT ModResult mod_update(ModError*) {
 }
 
 MOD_EXPORT ModResult mod_shutdown(ModError*) {
+    for (Shock& shock : g_shocks) end_shock(shock);
     // Give the game its own effect slots back.
     JPAEmitterManager* manager = dPa_control_c::getEmitterManager();
     if (manager != nullptr && manager->pResMgrAry == g_resSlots) {
