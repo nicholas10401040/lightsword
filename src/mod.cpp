@@ -70,6 +70,7 @@ DEFINE_HOOK(&dMenu_Collect2D_c::cursorPosSet, CollectCursor);
 DEFINE_HOOK(&dMenu_Collect2D_c::setItemNameString, CollectName);
 DEFINE_HOOK(&daItemBase_c::DrawBase, ItemDraw);
 DEFINE_HOOK(mDoExt_modelUpdateDL, ModelDraw);
+DEFINE_HOOK(dComIfGs_setCollectSword, CollectSword);
 DEFINE_HOOK(&dMeter2Draw_c::drawKanteraScreen, DrawKanteraScreen);
 
 namespace {
@@ -759,10 +760,12 @@ void track_bow(daAlink_c* link) {
 void give_early_bow();
 void give_early_shield();
 void find_grove_sword();
+void repair_master_flag();
 
 void on_light_sword_check_post(ModContext*, void* args, void*, void*) {
     daAlink_c* link = mods::arg<daAlink_c*>(args, 0);
     g_forced = false;
+    repair_master_flag();
     if (get_bool(g_unlimitedVar)) {
         g_solCharge = kSolMax;
     }
@@ -877,9 +880,14 @@ void on_arrow_shot_post(ModContext*, void* args, void*, void*) {
 // the save too. Parts of the game check that directly, which the check hook misses.
 bool g_swordSwapped = false;
 
+// dComIfGs_setSelectEquipSword also marks the sword as collected, so write the slot directly.
+void set_equipped_sword_only(u8 item) {
+    g_dComIfG_gameInfo.info.getPlayer().getPlayerStatusA().setSelectEquip(COLLECT_SWORD, item);
+}
+
 HookAction on_damage_pre(ModContext*, void* args, void*, void*) {
     if (early_sword()) {
-        dComIfGs_setSelectEquipSword(dItemNo_MASTER_SWORD_e);
+        set_equipped_sword_only(dItemNo_MASTER_SWORD_e);
         g_swordSwapped = true;
     }
     fopAc_ac_c* enemy = mods::arg<fopAc_ac_c*>(args, 0);
@@ -916,7 +924,7 @@ HookAction on_damage_pre(ModContext*, void* args, void*, void*) {
 
 void on_damage_post(ModContext*, void* args, void*, void*) {
     if (g_swordSwapped) {
-        dComIfGs_setSelectEquipSword(dItemNo_SWORD_e);
+        set_equipped_sword_only(dItemNo_SWORD_e);
         g_swordSwapped = false;
     }
     if (g_masked != nullptr) {
@@ -1290,6 +1298,29 @@ void give_early_bow() {
     dComIfGs_onItemFirstBit(dItemNo_BOW_e);  // lets enemies drop arrows
 }
 
+// Older builds marked the Master Sword as collected after a hit. Really pulling it also
+// records it as an obtained item, so a mark without that record is the bug.
+void repair_master_flag() {
+    if (get_bool(g_earlySwordVar) && dComIfGs_isCollectSword(COLLECT_MASTER_SWORD) &&
+        !dComIfGs_isCollectSword(COLLECT_LIGHT_SWORD) &&
+        !dComIfGs_isItemFirstBit(dItemNo_MASTER_SWORD_e) && !dComIfGp_event_runCheck())
+    {
+        dComIfGs_offCollectSword(COLLECT_MASTER_SWORD);
+        svc_log->info(mod_ctx, "removed the wrongly set Master Sword flag");
+    }
+}
+
+// While the early sword is on, only really receiving the Master Sword may mark it collected.
+// The pedestal records the item first, so its mark still goes through.
+HookAction on_collect_sword_pre(ModContext*, void* args, void*, void*) {
+    if (mods::arg<u8>(args, 0) == COLLECT_MASTER_SWORD && get_bool(g_earlySwordVar) &&
+        !dComIfGs_isItemFirstBit(dItemNo_MASTER_SWORD_e))
+    {
+        return HOOK_SKIP_ORIGINAL;
+    }
+    return HOOK_CONTINUE;
+}
+
 // Early Hylian shield, added on top of the story shields.
 void give_early_shield() {
     if (!get_bool(g_earlyShieldVar) || dComIfGs_isItemFirstBit(dItemNo_HYLIA_SHIELD_e) ||
@@ -1496,6 +1527,9 @@ MOD_EXPORT ModResult mod_initialize(ModError*) {
     svc_item->set_check_resolver(mod_ctx, nullptr, bow_chest, nullptr, nullptr);
     if (result == MOD_OK) {
         result = mods::hook::add_post<GetWallShield>(on_get_wall_shield_post);
+    }
+    if (result == MOD_OK) {
+        result = mods::hook::add_pre<CollectSword>(on_collect_sword_pre);
     }
     if (result == MOD_OK) {
         result = mods::hook::add_pre<CollectName>(on_collect_name_pre);
