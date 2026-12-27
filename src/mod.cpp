@@ -1,5 +1,6 @@
 // Light Sword Toggle: use the Light Sword outside the Palace of Twilight,
 // with an R + X Sol switch and a Sol capacity meter.
+#include <cstdio>
 #include <cstring>
 
 #include "mods/service.hpp"
@@ -95,6 +96,27 @@ void on_light_sword_check_post(ModContext*, void* args, void*, void*) {
 // R + X switches Sol on and off, and stops X from using its item.
 void on_stick_data_post(ModContext*, void* args, void*, void*) {
     daAlink_c* link = mods::arg<daAlink_c*>(args, 0);
+
+    // Temporary button test: write what the game sees to the log.
+    static bool hookSeen = false;
+    static bool rWasHeld = false;
+    const bool lockR = mDoCPd_c::getHoldLockR(PAD_1);
+    const bool clickR = mDoCPd_c::getHoldR(PAD_1);
+    const bool xPressed = mDoCPd_c::getTrigX(PAD_1);
+    if (!hookSeen) {
+        hookSeen = true;
+        svc_log->info(mod_ctx, "SOLTEST input hook is running");
+    }
+    if (xPressed || ((lockR || clickR) && !rWasHeld)) {
+        char line[128];
+        std::snprintf(line, sizeof(line), "SOLTEST X=%d lockR=%d R=%d item=%d usable=%d sol=%d",
+            static_cast<int>(xPressed), static_cast<int>(lockR), static_cast<int>(clickR),
+            static_cast<int>(link->mEquipItem), static_cast<int>(sol_usable(link)),
+            static_cast<int>(g_solOn));
+        svc_log->info(mod_ctx, line);
+    }
+    rWasHeld = lockR || clickR;
+
     // Only with the sword drawn (0x103). Stowing it never changes the switch.
     if (!get_bool(g_buttonVar) || !sol_usable(link) || link->mEquipItem != 0x103 ||
         (!mDoCPd_c::getHoldLockR(PAD_1) && !mDoCPd_c::getHoldR(PAD_1)))
@@ -151,6 +173,13 @@ void on_damage_post(ModContext*, void* args, void*, void*) {
     if (!get_bool(g_meterVar) || link == nullptr || !sol_usable(link)) {
         return;
     }
+
+    // Temporary test: write each sword hit's numbers to the log.
+    char line[96];
+    std::snprintf(line, sizeof(line), "SOLHIT before=%d after=%d glow=%d meter=%d",
+        g_healthBefore, static_cast<int>(enemy->health), static_cast<int>(g_forced),
+        g_solCharge);
+    svc_log->info(mod_ctx, line);
 
     // Overkill does not count.
     int after = enemy->health > 0 ? enemy->health : 0;
