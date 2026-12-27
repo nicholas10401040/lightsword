@@ -194,6 +194,15 @@ void on_meter_draw_post(ModContext*, void* args, void*, void*) {
         return;
     }
 
+    // Show and fade together with the hearts, for example after a loading zone.
+    float hud = meter->mpLifeParent->getAlphaRate();
+    if (hud <= 0.0f) {
+        return;
+    }
+    if (hud > 1.0f) {
+        hud = 1.0f;
+    }
+
     const bool swordIconShown = meter->mpButtonParent->getPanePtr()->isVisible();
     if (!swordIconShown) {
         g_meterX = 0.0f;
@@ -201,7 +210,7 @@ void on_meter_draw_post(ModContext*, void* args, void*, void*) {
     }
 
     const float fill = static_cast<float>(g_solCharge) / kSolMax;
-    meter->mpMagicParent->setAlphaRate(1.0f);
+    meter->mpMagicParent->setAlphaRate(hud);
     // The game keeps its own Light Sword lit in the Palace of Twilight.
     const bool inPalace = std::strncmp(dComIfGp_getStartStageName(), "D_MN08", 6) == 0;
     const bool switchedOn =
@@ -213,9 +222,9 @@ void on_meter_draw_post(ModContext*, void* args, void*, void*) {
         meter->mpMagicMeter->setBlackWhite(JUtility::TColor(255, 255, 255, 255),
                                            JUtility::TColor(210, 210, 210, 255));
     }
-    meter->mpMagicMeter->setAlphaRate(1.0f);
-    meter->mpMagicFrameL->setAlphaRate(1.0f);
-    meter->mpMagicFrameR->setAlphaRate(1.0f);
+    meter->mpMagicMeter->setAlphaRate(hud);
+    meter->mpMagicFrameL->setAlphaRate(hud);
+    meter->mpMagicFrameR->setAlphaRate(hud);
     meter->mpMagicMeter->resize(fill * meter->mpMagicMeter->getInitSizeX(),
                                 meter->mpMagicMeter->getInitSizeY());
     meter->mpMagicFrameR->move(meter->mpMagicFrameR->getInitPosX(),
