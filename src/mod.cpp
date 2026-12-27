@@ -65,7 +65,7 @@ ConfigVarHandle g_earlyVar = 0;
 ConfigVarHandle g_buttonVar = 0;
 ConfigVarHandle g_meterVar = 0;
 
-bool g_solOn = true;       // R + X switch
+bool g_solOn = false;      // Sol switched on
 int g_solCharge = kSolMax;
 bool g_forced = false;     // glow is on because of this mod
 dCcD_GObjInf* g_masked = nullptr;
@@ -83,23 +83,39 @@ bool get_bool(ConfigVarHandle var) {
     return svc_config->get_bool(mod_ctx, var, &value) == MOD_OK && value;
 }
 
-// Master Sword in hand, and the options say this save may use Sol.
-bool sol_usable(daAlink_c* link) {
-    if (link->checkWolf() || !link->checkMasterSwordEquip()) {
+// Playing as human Link, and the options say this save may use Sol. Any sword.
+bool sol_available(daAlink_c* link) {
+    if (link->checkWolf()) {
         return false;
     }
     if (dComIfGs_isCollectSword(COLLECT_LIGHT_SWORD)) {
-        return get_bool(g_enabledVar) && daPy_py_c::checkLightMasterSwordEquip();
+        return get_bool(g_enabledVar);
     }
     // Early activation stays off inside the Palace of Twilight (D_MN08).
     return get_bool(g_earlyVar) &&
            std::strncmp(dComIfGp_getStartStageName(), "D_MN08", 6) != 0;
 }
 
-// Whether Sol is switched on and charged right now.
+// Only the Master Sword takes Sol itself, and only its hits fill the meter.
+bool sol_usable(daAlink_c* link) {
+    if (!sol_available(link) || !link->checkMasterSwordEquip()) {
+        return false;
+    }
+    return !dComIfGs_isCollectSword(COLLECT_LIGHT_SWORD) ||
+           daPy_py_c::checkLightMasterSwordEquip();
+}
+
+// With the meter, Sol stays on until it is empty. Without it, R + X flips it.
+bool sol_on() {
+    if (get_bool(g_meterVar)) {
+        return g_solOn && g_solCharge > 0;
+    }
+    return !get_bool(g_buttonVar) || g_solOn;
+}
+
+// Whether the bow comes out as the light bow.
 bool sol_ready(daAlink_c* link) {
-    return sol_usable(link) && (!get_bool(g_buttonVar) || g_solOn) &&
-           (!get_bool(g_meterVar) || g_solCharge > 0);
+    return sol_available(link) && sol_on();
 }
 
 // Zelda's bow and light arrow, loaded from the final battle's archive.
@@ -522,11 +538,11 @@ void update_arrow_effects(daAlink_c* link) {
         for (HitEmitter& hit : g_hitEmitters) hit = {};
         for (FlyingArrow& arrow : g_flying) arrow.active = false;
         for (Shock& shock : g_shocks) shock = {};
-        if (sol_usable(link)) load_arrow_sounds();
+        if (sol_available(link)) load_arrow_sounds();
     }
 
     static bool soundsLoaded = false;
-    if (sol_usable(link)) {
+    if (sol_available(link)) {
         load_arrow_effects();
         if (!soundsLoaded) {
             soundsLoaded = true;
@@ -606,13 +622,27 @@ void burst_on_hit(dCcD_GObjInf* collider) {
     }
 }
 
+// The light bow only fires light arrows. With the meter empty it acts like having
+// no arrows: nothing gets nocked, so nothing fires until the bow is put away.
+bool light_bow_empty() {
+    return g_solBow && get_bool(g_meterVar) && g_solCharge <= 0;
+}
+
+void unnock_if_empty(daAlink_c* link) {
+    fopAc_ac_c* held = link->mItemAcKeep.getActor();
+    if (light_bow_empty() && held != nullptr && fopAcM_GetName(held) == fpcNm_ARROW_e) {
+        link->deleteArrow();
+    }
+}
+
 // Runs every frame. When the bow is newly taken out, Sol on gives the light bow.
 void track_bow(daAlink_c* link) {
     static bool bowWasOut = false;
     const bool bowOut = link->mEquipItem == dItemNo_BOW_e ||
                         link->mEquipItem == dItemNo_BOMB_ARROW_e;
     if (bowOut && !bowWasOut) {
-        g_solBow = sol_ready(link);
+        // The Ganondorf horseback fight keeps the game's own bow.
+        g_solBow = sol_ready(link) && fopAcM_SearchByName(fpcNm_B_GND_e) == nullptr;
         char line[96];
         std::snprintf(line, sizeof(line), "SOLBOW drawn item=%d light=%d meter=%d",
             static_cast<int>(link->mEquipItem), static_cast<int>(g_solBow), g_solCharge);
@@ -622,6 +652,7 @@ void track_bow(daAlink_c* link) {
         g_solBow = false;
     }
     bowWasOut = bowOut;
+    unnock_if_empty(link);
 
     // While the light bow is out, the nocked arrow looks like a light arrow.
     if (g_solBow) {
@@ -641,6 +672,10 @@ void track_bow(daAlink_c* link) {
 void on_light_sword_check_post(ModContext*, void* args, void*, void*) {
     daAlink_c* link = mods::arg<daAlink_c*>(args, 0);
     g_forced = false;
+    // With the R + X option off, a full meter switches Sol on by itself.
+    if (get_bool(g_meterVar) && !get_bool(g_buttonVar) && g_solCharge >= kSolMax) {
+        g_solOn = true;
+    }
     track_bow(link);
     update_arrow_effects(link);
 
@@ -648,10 +683,7 @@ void on_light_sword_check_post(ModContext*, void* args, void*, void*) {
     if (link->checkNoResetFlg3(daPy_py_c::FLG3_UNK_100000) || !sol_usable(link)) {
         return;
     }
-    if (get_bool(g_buttonVar) && !g_solOn) {
-        return;
-    }
-    if (get_bool(g_meterVar) && g_solCharge <= 0) {
+    if (!sol_on()) {
         return;
     }
     // Leave the Ganondorf horseback fight as it is.
@@ -667,13 +699,13 @@ void on_light_sword_check_post(ModContext*, void* args, void*, void*) {
 // sees it, so the Sol switch listens there. Wolf howling is left alone.
 HookAction on_wolf_howl_pre(ModContext*, void* args, void*, void*) {
     daAlink_c* link = mods::arg<daAlink_c*>(args, 0);
-    // Only with the sword drawn (0x103). Stowing it never changes the switch.
-    if (!get_bool(g_buttonVar) || !sol_usable(link) || link->mEquipItem != 0x103) {
+    // Works with anything in hand. With the meter it only switches on, and only when full.
+    if (!get_bool(g_buttonVar) || !sol_available(link)) {
         return HOOK_CONTINUE;
     }
-    if (g_solOn) {
-        g_solOn = false;
-    } else if (!get_bool(g_meterVar) || g_solCharge > 0) {
+    if (!get_bool(g_meterVar)) {
+        g_solOn = !g_solOn;
+    } else if (!g_solOn && g_solCharge >= kSolMax) {
         g_solOn = true;
     }
     return HOOK_CONTINUE;
@@ -682,7 +714,9 @@ HookAction on_wolf_howl_pre(ModContext*, void* args, void*, void*) {
 // The light bow cannot use bomb arrows: swap back to a plain arrow.
 HookAction on_bow_action_pre(ModContext*, void* args, void*, void*) {
     daAlink_c* link = mods::arg<daAlink_c*>(args, 0);
-    if (g_solBow && sol_usable(link) && link->mEquipItem != dItemNo_PACHINKO_e &&
+    // Runs just before the game checks for the button release.
+    unnock_if_empty(link);
+    if (g_solBow && sol_available(link) && link->mEquipItem != dItemNo_PACHINKO_e &&
         (!get_bool(g_meterVar) || g_solCharge > 0) && link->field_0x301e == 1)
     {
         link->field_0x301e = 0;
@@ -710,7 +744,7 @@ void on_arrow_shot_post(ModContext*, void* args, void*, void*) {
         static_cast<int>(arrow->mArrowType), static_cast<int>(g_solBow), g_solCharge);
     svc_log->info(mod_ctx, line);
 
-    if (!g_solBow || link == nullptr || arrow->mArrowType != 0 || !sol_usable(link) ||
+    if (!g_solBow || link == nullptr || arrow->mArrowType != 0 || !sol_available(link) ||
         fopAcM_SearchByName(fpcNm_B_GND_e) != nullptr)
     {
         return;
@@ -825,9 +859,9 @@ void on_damage_post(ModContext*, void* args, void*, void*) {
         g_solCharge -= removed;
         if (g_solCharge <= 0) {
             g_solCharge = 0;
-            g_solOn = false;  // turn back on by hand with R + X
+            g_solOn = false;  // must refill completely before it can go on again
         }
-    } else if (!link->checkNoResetFlg3(daPy_py_c::FLG3_UNK_100000)) {
+    } else if (!g_solOn && !link->checkNoResetFlg3(daPy_py_c::FLG3_UNK_100000)) {
         g_solCharge += removed;
         if (g_solCharge > kSolMax) {
             g_solCharge = kSolMax;
@@ -835,14 +869,15 @@ void on_damage_post(ModContext*, void* args, void*, void*) {
     }
 }
 
-// Draws a copy of the lantern meter under the sword icon: gold = on, white = off.
+// Draws a copy of the lantern meter under the hearts.
+// White = filling, green = full and ready, gold = Sol on.
 void on_meter_draw_post(ModContext*, void* args, void*, void*) {
     dMeter2Draw_c* meter = mods::arg<dMeter2Draw_c*>(args, 0);
     if (mods::arg<u8>(args, 1) != 2 || !get_bool(g_meterVar)) {
         return;
     }
     daAlink_c* link = static_cast<daAlink_c*>(dComIfGp_getPlayer(0));
-    if (link == nullptr || !sol_usable(link) || dComIfGp_isPauseFlag() ||
+    if (link == nullptr || !sol_available(link) || dComIfGp_isPauseFlag() ||
         dComIfGp_event_runCheck())
     {
         return;
@@ -857,21 +892,14 @@ void on_meter_draw_post(ModContext*, void* args, void*, void*) {
         hud = 1.0f;
     }
 
-    const bool swordIconShown = meter->mpButtonParent->getPanePtr()->isVisible();
-    if (!swordIconShown) {
-        g_meterX = 0.0f;
-        g_meterY = 40.0f;
-    }
-
     const float fill = static_cast<float>(g_solCharge) / kSolMax;
     meter->mpMagicParent->setAlphaRate(hud);
-    // The game keeps its own Light Sword lit in the Palace of Twilight.
-    const bool inPalace = std::strncmp(dComIfGp_getStartStageName(), "D_MN08", 6) == 0;
-    const bool switchedOn =
-        inPalace || ((!get_bool(g_buttonVar) || g_solOn) && g_solCharge > 0);
-    if (switchedOn) {
+    if (sol_on()) {
         meter->mpMagicMeter->setBlackWhite(JUtility::TColor(255, 255, 140, 255),
                                            JUtility::TColor(230, 170, 0, 255));
+    } else if (g_solCharge >= kSolMax) {
+        meter->mpMagicMeter->setBlackWhite(JUtility::TColor(190, 255, 190, 255),
+                                           JUtility::TColor(20, 200, 40, 255));
     } else {
         meter->mpMagicMeter->setBlackWhite(JUtility::TColor(255, 255, 255, 255),
                                            JUtility::TColor(210, 210, 210, 255));
@@ -885,17 +913,26 @@ void on_meter_draw_post(ModContext*, void* args, void*, void*) {
                                meter->mpMagicFrameL->getInitPosY());
     meter->mpMagicBase->resize(meter->mpMagicBase->getInitSizeX(),
                                meter->mpMagicBase->getInitSizeY());
-    meter->mpMagicParent->scale(0.6f, 0.6f);
+    // Follow the game's HUD size setting, like the hearts do.
+    const float size = 0.6f * meter->mpLifeParent->getPanePtr()->mScaleX;
+    meter->mpMagicParent->scale(size, size);
     meter->mpMagicParent->paneTrans(g_meterX, g_meterY);
     meter->mpKanteraScreen->draw(0.0f, 0.0f, dComIfGp_getCurrentGrafPort());
 
-    // Nudge the meter so that next frame it sits under the sword icon.
-    if (swordIconShown) {
-        Vec now = meter->mpMagicBase->getPanePtr()->getGlbVtx(0);
-        Vec icon = meter->mpItemB->getPanePtr()->getGlbVtx(2);
-        g_meterX += icon.x - now.x;
-        g_meterY += icon.y - now.y;
+    // Nudge the meter so that next frame it sits under the last row of hearts.
+    const bool twoRows = dComIfGs_getMaxLife() / 5 > 10;
+    Vec left = meter->mpLifeParts[0]->getPanePtr()->getGlbVtx(0);
+    Vec row = meter->mpLifeParts[twoRows ? 10 : 0]->getPanePtr()->getGlbVtx(2);
+    Vec top = meter->mpMagicBase->getPanePtr()->getGlbVtx(0);
+    Vec bottom = meter->mpMagicBase->getPanePtr()->getGlbVtx(2);
+    float targetY = row.y + 2.0f;
+    // Make room while the game shows its own bar there (lantern oil, breath, magic).
+    if (meter->getMeterGaugeAlphaRate(1) > 0.0f || meter->getMeterGaugeAlphaRate(2) > 0.0f)
+    {
+        targetY += (bottom.y - top.y) * 1.4f;
     }
+    g_meterX += left.x - top.x;
+    g_meterY += targetY - top.y;
 }
 
 ModResult register_toggle(const char* name, bool fallback, ConfigVarHandle& handle) {
@@ -971,9 +1008,9 @@ MOD_EXPORT ModResult mod_initialize(ModError*) {
         add_toggle(pane, "Light Sword damage",
             "Off keeps normal Master Sword damage outside the Palace.", g_damageVar);
         add_toggle(pane, "R + X switches Sol",
-            "Hold R and press X with the Master Sword.", g_buttonVar);
+            "Hold R and press X. With the meter, only when it is full.", g_buttonVar);
         add_toggle(pane, "Sol capacity meter",
-            "Sol drains with damage dealt and recharges while off.", g_meterVar);
+            "Stays on until empty. Refill with the Master Sword.", g_meterVar);
         return MOD_OK;
     };
     return svc_ui->register_mods_panel(mod_ctx, &panel);
