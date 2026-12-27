@@ -30,7 +30,6 @@ IMPORT_SERVICE(UiService, svc_ui);
 DEFINE_HOOK(&daAlink_c::checkLightSwordMtrl, CheckLightSwordMtrl);
 DEFINE_HOOK(cc_at_check, CcAtCheck);
 DEFINE_HOOK(&daAlink_c::handleWolfHowl, HandleWolfHowl);
-DEFINE_HOOK(&daAlink_c::setBowModel, SetBowModel);
 DEFINE_HOOK(&daAlink_c::checkUpperItemActionBow, UpperActionBow);
 DEFINE_HOOK(&daArrow_c::arrowShooting, ArrowShooting);
 DEFINE_HOOK(&dMeter2Draw_c::drawKanteraScreen, DrawKanteraScreen);
@@ -79,9 +78,34 @@ bool sol_usable(daAlink_c* link) {
            std::strncmp(dComIfGp_getStartStageName(), "D_MN08", 6) != 0;
 }
 
+// Whether Sol is switched on and charged right now.
+bool sol_ready(daAlink_c* link) {
+    return sol_usable(link) && (!get_bool(g_buttonVar) || g_solOn) &&
+           (!get_bool(g_meterVar) || g_solCharge > 0);
+}
+
+// Runs every frame. When the bow is newly taken out, Sol on gives the light bow.
+void track_bow(daAlink_c* link) {
+    static bool bowWasOut = false;
+    const bool bowOut = link->mEquipItem == dItemNo_BOW_e ||
+                        link->mEquipItem == dItemNo_BOMB_ARROW_e;
+    if (bowOut && !bowWasOut) {
+        g_solBow = sol_ready(link);
+        char line[96];
+        std::snprintf(line, sizeof(line), "SOLBOW drawn item=%d light=%d meter=%d",
+            static_cast<int>(link->mEquipItem), static_cast<int>(g_solBow), g_solCharge);
+        svc_log->info(mod_ctx, line);
+    }
+    if (!bowOut) {
+        g_solBow = false;
+    }
+    bowWasOut = bowOut;
+}
+
 void on_light_sword_check_post(ModContext*, void* args, void*, void*) {
     daAlink_c* link = mods::arg<daAlink_c*>(args, 0);
     g_forced = false;
+    track_bow(link);
 
     // The game has already turned it on.
     if (link->checkNoResetFlg3(daPy_py_c::FLG3_UNK_100000) || !sol_usable(link)) {
@@ -118,18 +142,6 @@ HookAction on_wolf_howl_pre(ModContext*, void* args, void*, void*) {
     return HOOK_CONTINUE;
 }
 
-// Whether Sol is switched on and charged right now.
-bool sol_ready(daAlink_c* link) {
-    return sol_usable(link) && (!get_bool(g_buttonVar) || g_solOn) &&
-           (!get_bool(g_meterVar) || g_solCharge > 0);
-}
-
-// Checked when the bow is taken out: Sol on gives the light bow.
-void on_bow_drawn_post(ModContext*, void* args, void*, void*) {
-    daAlink_c* link = mods::arg<daAlink_c*>(args, 0);
-    g_solBow = link->mEquipItem != dItemNo_HAWK_ARROW_e && sol_ready(link);
-}
-
 // The light bow cannot use bomb arrows: swap back to a plain arrow.
 HookAction on_bow_action_pre(ModContext*, void* args, void*, void*) {
     daAlink_c* link = mods::arg<daAlink_c*>(args, 0);
@@ -156,6 +168,11 @@ void on_arrow_shot_post(ModContext*, void* args, void*, void*) {
     }
 
     daAlink_c* link = static_cast<daAlink_c*>(dComIfGp_getPlayer(0));
+    char line[96];
+    std::snprintf(line, sizeof(line), "SOLBOW shot type=%d light=%d meter=%d",
+        static_cast<int>(arrow->mArrowType), static_cast<int>(g_solBow), g_solCharge);
+    svc_log->info(mod_ctx, line);
+
     if (!g_solBow || link == nullptr || arrow->mArrowType != 0 || !sol_usable(link) ||
         fopAcM_SearchByName(fpcNm_B_GND_e) != nullptr)
     {
@@ -382,9 +399,6 @@ MOD_EXPORT ModResult mod_initialize(ModError*) {
     }
     if (result == MOD_OK) {
         result = mods::hook::add_post<DrawKanteraScreen>(on_meter_draw_post);
-    }
-    if (result == MOD_OK) {
-        result = mods::hook::add_post<SetBowModel>(on_bow_drawn_post);
     }
     if (result == MOD_OK) {
         result = mods::hook::add_pre<UpperActionBow>(on_bow_action_pre);
