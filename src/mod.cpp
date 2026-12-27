@@ -6,10 +6,13 @@
 #include "mods/service.hpp"
 #include "mods/svc/config.h"
 #include "mods/svc/hook.hpp"
+#include "mods/svc/item.h"
 #include "mods/svc/log.h"
+#include "mods/svc/message.h"
 #include "mods/svc/ui.h"
 
 #include "JSystem/J2DGraph/J2DGrafContext.h"
+#include "JSystem/J2DGraph/J2DPicture.h"
 #include "Z2AudioLib/Z2AudioMgr.h"
 #include "Z2AudioLib/Z2SceneMgr.h"
 #include "Z2AudioLib/Z2SeMgr.h"
@@ -27,8 +30,11 @@
 #include "d/d_cc_d.h"
 #include "d/d_cc_uty.h"
 #include "d/d_com_inf_game.h"
+#include "d/d_item.h"
 #include "d/d_kankyo.h"
+#include "d/d_menu_collect.h"
 #include "d/d_meter2_draw.h"
+#include "d/d_meter2_info.h"
 #include "d/d_pane_class.h"
 #include "d/d_particle.h"
 #include "d/d_stage.h"
@@ -44,6 +50,8 @@ IMPORT_SERVICE(LogService, svc_log);
 IMPORT_SERVICE(HookService, svc_hook);
 IMPORT_SERVICE(ConfigService, svc_config);
 IMPORT_SERVICE(UiService, svc_ui);
+IMPORT_SERVICE(MessageService, svc_message);
+IMPORT_SERVICE(ItemService, svc_item);
 
 DEFINE_HOOK(&daAlink_c::checkLightSwordMtrl, CheckLightSwordMtrl);
 DEFINE_HOOK(cc_at_check, CcAtCheck);
@@ -52,6 +60,11 @@ DEFINE_HOOK(&daAlink_c::checkUpperItemActionBow, UpperActionBow);
 DEFINE_HOOK(&daArrow_c::arrowShooting, ArrowShooting);
 DEFINE_HOOK(&daAlink_c::draw, AlinkDraw);
 DEFINE_HOOK(&daAlink_c::commonBottleDrink, BottleDrink);
+DEFINE_HOOK(&daAlink_c::setBottleModel, BottleModel);
+DEFINE_HOOK(&daPy_py_c::checkMasterSwordEquip, MasterSwordCheck);
+DEFINE_HOOK(item_func_BOW, GetBow);
+DEFINE_HOOK(&dMeter2Info_c::readItemTexture, ItemIcon);
+DEFINE_HOOK(&dMenu_Collect2D_c::cursorPosSet, CollectCursor);
 DEFINE_HOOK(&dMeter2Draw_c::drawKanteraScreen, DrawKanteraScreen);
 
 namespace {
@@ -69,6 +82,8 @@ ConfigVarHandle g_meterVar = 0;
 ConfigVarHandle g_unlimitedVar = 0;
 ConfigVarHandle g_bowLockVar = 0;
 ConfigVarHandle g_potionVar = 0;
+ConfigVarHandle g_earlySwordVar = 0;
+ConfigVarHandle g_earlyBowVar = 0;
 ConfigVarHandle g_beatenVar = 0;  // not shown: set when Ganondorf falls
 
 bool g_solOn = false;      // Sol switched on
@@ -98,8 +113,17 @@ bool bow_allowed() {
     return !get_bool(g_bowLockVar) || get_bool(g_beatenVar);
 }
 
+// The Ordon sword standing in for the Master Sword. The save is not told.
+bool early_sword() {
+    return get_bool(g_earlySwordVar) && dComIfGs_getSelectEquipSword() == dItemNo_SWORD_e &&
+           !dComIfGs_isCollectSword(COLLECT_MASTER_SWORD);
+}
+
 // The Master Sword can carry Sol: it is owned, and the options allow it.
 bool sword_path() {
+    if (get_bool(g_earlySwordVar) && !dComIfGs_isCollectSword(COLLECT_MASTER_SWORD)) {
+        return dComIfGs_isCollectSword(COLLECT_ORDON_SWORD);
+    }
     if (!dComIfGs_isCollectSword(COLLECT_MASTER_SWORD)) {
         return false;
     }
@@ -549,6 +573,30 @@ void charge_glow(daArrow_c* arrow) {
     }
 }
 
+// Light carried by a light arrow, nocked or flying, until it lands.
+LIGHT_INFLUENCE g_arrowLight = {};
+bool g_arrowLit = false;
+
+void set_arrow_light(daArrow_c* arrow) {
+    if (arrow == nullptr) {
+        if (g_arrowLit) {
+            dKy_plight_cut(&g_arrowLight);
+            g_arrowLit = false;
+        }
+        return;
+    }
+    g_arrowLight.mPosition = arrow->current.pos;
+    g_arrowLight.mColor.r = 255;
+    g_arrowLight.mColor.g = 220;
+    g_arrowLight.mColor.b = 130;
+    g_arrowLight.mPow = 600.0f;
+    g_arrowLight.mFluctuation = 1.0f;
+    if (!g_arrowLit) {
+        dKy_plight_set(&g_arrowLight);
+        g_arrowLit = true;
+    }
+}
+
 // Runs every frame.
 void update_arrow_effects(daAlink_c* link) {
     // A new area deletes every effect, so forget ours.
@@ -562,6 +610,7 @@ void update_arrow_effects(daAlink_c* link) {
         for (HitEmitter& hit : g_hitEmitters) hit = {};
         for (FlyingArrow& arrow : g_flying) arrow.active = false;
         for (Shock& shock : g_shocks) shock = {};
+        g_arrowLit = false;  // a new area empties the light list too
         if (sol_available(link)) load_arrow_sounds();
     }
 
@@ -629,6 +678,7 @@ void update_arrow_effects(daAlink_c* link) {
     {
         glowing = static_cast<daArrow_c*>(held);
     }
+    set_arrow_light(glowing);
     if (glowing != nullptr) {
         charge_glow(glowing);
     } else {
@@ -693,6 +743,8 @@ void track_bow(daAlink_c* link) {
     }
 }
 
+void give_early_bow();
+
 void on_light_sword_check_post(ModContext*, void* args, void*, void*) {
     daAlink_c* link = mods::arg<daAlink_c*>(args, 0);
     g_forced = false;
@@ -708,6 +760,7 @@ void on_light_sword_check_post(ModContext*, void* args, void*, void*) {
     if (get_bool(g_meterVar) && !get_bool(g_buttonVar) && g_solCharge >= kSolMax) {
         g_solOn = true;
     }
+    give_early_bow();
     track_bow(link);
     update_arrow_effects(link);
 
@@ -904,11 +957,27 @@ void on_damage_post(ModContext*, void* args, void*, void*) {
     }
 }
 
-// Magic potion: blue potion and blue jelly fill the Sol meter instead of hearts.
+// Magic potion: blue potion, blue jelly and purple jelly fill the Sol meter.
 float g_lifeBefore = 0.0f;
+bool g_purpleSwapped = false;
 
-HookAction on_drink_pre(ModContext*, void*, void*, void*) {
+bool magic_item(int item) {
+    return item == dItemNo_BLUE_BOTTLE_e || item == dItemNo_CHUCHU_BLUE_e ||
+           item == dItemNo_CHUCHU_PURPLE_e;
+}
+
+bool magic_on(daAlink_c* link) {
+    return link != nullptr && get_bool(g_potionVar) && get_bool(g_meterVar) && sol_available(link);
+}
+
+HookAction on_drink_pre(ModContext*, void* args, void*, void*) {
+    daAlink_c* link = mods::arg<daAlink_c*>(args, 0);
     g_lifeBefore = dComIfGp_getItemLifeCount();
+    // Purple jelly normally does something random. Drink it as a blue potion instead.
+    g_purpleSwapped = link->mEquipItem == dItemNo_CHUCHU_PURPLE_e && magic_on(link);
+    if (g_purpleSwapped) {
+        link->mEquipItem = dItemNo_BLUE_BOTTLE_e;
+    }
     return HOOK_CONTINUE;
 }
 
@@ -917,13 +986,144 @@ void on_drink_post(ModContext*, void* args, void*, void*) {
     const bool blue = link->mEquipItem == dItemNo_BLUE_BOTTLE_e ||
                       link->mEquipItem == dItemNo_CHUCHU_BLUE_e;
     const float added = dComIfGp_getItemLifeCount() - g_lifeBefore;
-    if (!blue || added <= 0.0f || !get_bool(g_potionVar) || !get_bool(g_meterVar) ||
-        !sol_available(link))
+    if (blue && added > 0.0f && magic_on(link)) {
+        dComIfGp_setItemLifeCount(-added, 0);
+        g_solCharge = kSolMax;
+    }
+    // Only undo our own swap if the game has not put the bottle away meanwhile.
+    if (g_purpleSwapped && link->mEquipItem == dItemNo_BLUE_BOTTLE_e) {
+        link->mEquipItem = dItemNo_CHUCHU_PURPLE_e;
+    }
+    g_purpleSwapped = false;
+}
+
+// Magic potion is green in the bottle.
+void on_bottle_model_post(ModContext*, void* args, void*, void*) {
+    daAlink_c* link = mods::arg<daAlink_c*>(args, 0);
+    if (magic_item(mods::arg<u16>(args, 1)) && magic_on(link) && link->field_0x0724 != nullptr) {
+        link->field_0x0724->setFrame(1.0f);
+    }
+}
+
+// New wording for the scoop message and the item screen.
+bool magic_text(ModContext*, const MessageOverrideContext*, MessageTextData* out, void* data) {
+    if (out == nullptr || !get_bool(g_potionVar) || !get_bool(g_meterVar)) {
+        return false;
+    }
+    const char* text = static_cast<const char*>(data);
+    out->text = reinterpret_cast<const uint8_t*>(text);
+    out->text_size = std::strlen(text) + 1;
+    return true;
+}
+
+void add_text(int id, MessageOverrideFn fn, const char* text) {
+    MessageOverrideHandle handle = 0;
+    svc_message->override_message_fn(mod_ctx, 0, id, MESSAGE_LANGUAGE_ENGLISH, fn,
+        const_cast<char*>(text), &handle);
+}
+
+void register_magic_text() {
+    for (const int item : {static_cast<int>(dItemNo_BLUE_BOTTLE_e),
+             static_cast<int>(dItemNo_CHUCHU_BLUE_e), static_cast<int>(dItemNo_CHUCHU_PURPLE_e)})
+    {
+        const bool potion = item == dItemNo_BLUE_BOTTLE_e;
+        add_text(item + 0x65, magic_text,
+            potion ? "You got Magic Potion!\nDrink it to refill your\nSol meter."
+                   : "You got Magic Jelly!\nDrink it to refill your\nSol meter.");
+        add_text(item + 0x165, magic_text, potion ? "Magic Potion" : "Magic Jelly");
+        add_text(item + 0x265, magic_text, "Drink it to refill your\nSol meter.");
+    }
+}
+
+// The Ordon sword is called the Master Sword until the real one is earned.
+bool early_sword_name() {
+    return get_bool(g_earlySwordVar) && !dComIfGs_isCollectSword(COLLECT_MASTER_SWORD);
+}
+
+bool sword_text(ModContext*, const MessageOverrideContext*, MessageTextData* out, void* data) {
+    if (out == nullptr || !early_sword_name()) {
+        return false;
+    }
+    const char* text = static_cast<const char*>(data);
+    out->text = reinterpret_cast<const uint8_t*>(text);
+    out->text_size = std::strlen(text) + 1;
+    return true;
+}
+
+void register_sword_text() {
+    add_text(dItemNo_SWORD_e + 0x65, sword_text, "You got the Master Sword!");
+    add_text(dItemNo_SWORD_e + 0x165, sword_text, "Master Sword");
+    add_text(dItemNo_SWORD_e + 0x265, sword_text, "The blade that carries Sol.");
+}
+
+// Master Sword icon wherever the game asks for the Ordon sword's.
+HookAction on_item_icon_pre(ModContext*, void* args, void*, void*) {
+    u8& item = mods::arg_ref<u8>(args, 1);
+    if (item == dItemNo_SWORD_e && early_sword_name()) {
+        item = dItemNo_MASTER_SWORD_e;
+    }
+    return HOOK_CONTINUE;
+}
+
+// The sword slot on the collection screen has its own picture.
+void on_collect_cursor_post(ModContext*, void* args, void*, void*) {
+    alignas(32) static u8 texture[0xC00];
+    dMenu_Collect2D_c* menu = mods::arg<dMenu_Collect2D_c*>(args, 0);
+    if (!early_sword_name() || !dComIfGs_isCollectSword(COLLECT_ORDON_SWORD)) {
+        return;
+    }
+    J2DPane* pane = menu->mpScreen->search(MULTI_CHAR('ken_01'));
+    if (pane == nullptr || pane->getTypeID() != 18) {
+        return;
+    }
+    g_meter2_info.readItemTexture(dItemNo_MASTER_SWORD_e, texture,
+        static_cast<J2DPicture*>(pane), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, -1);
+}
+
+// The early Master Sword: the game treats the Ordon sword as one.
+void on_master_check_post(ModContext*, void*, void* retval, void*) {
+    if (retval != nullptr && early_sword()) {
+        *static_cast<BOOL*>(retval) = TRUE;
+    }
+}
+
+// Early hero's bow, in the inventory from the start of the game.
+void give_early_bow() {
+    if (!get_bool(g_earlyBowVar) || dComIfGs_isItemFirstBit(dItemNo_BOW_e) || dComIfGp_event_runCheck())
     {
         return;
     }
-    dComIfGp_setItemLifeCount(-added, 0);
-    g_solCharge = kSolMax;
+    dComIfGs_setItem(SLOT_4, dItemNo_BOW_e);
+    dComIfGs_setArrowMax(30);
+    dComIfGs_setArrowNum(30);
+    dComIfGs_onItemFirstBit(dItemNo_BOW_e);  // lets enemies drop arrows
+}
+
+// With the bow already given, its dungeon chest holds 30 arrows instead.
+bool bow_chest(ModContext*, const ItemCheckInfo* info, ItemCheckResolution* out, void*) {
+    if (info == nullptr || out == nullptr || info->vanilla_item != dItemNo_BOW_e ||
+        !get_bool(g_earlyBowVar) || !dComIfGs_isItemFirstBit(dItemNo_BOW_e))
+    {
+        return false;
+    }
+    out->item = dItemNo_ARROW_30_e;
+    out->display_item = dItemNo_NONE_e;
+    return true;
+}
+
+// Picking up the real bow later must not shrink a bigger quiver.
+u8 g_quiver = 0;
+
+HookAction on_get_bow_pre(ModContext*, void*, void*, void*) {
+    g_quiver = dComIfGs_getArrowMax();
+    return HOOK_CONTINUE;
+}
+
+void on_get_bow_post(ModContext*, void*, void*, void*) {
+    if (g_quiver > 30) {
+        dComIfGs_setArrowMax(g_quiver);
+        dComIfGs_setArrowNum(g_quiver);
+    }
 }
 
 // Draws a copy of the lantern meter under the hearts.
@@ -1026,7 +1226,9 @@ MOD_EXPORT ModResult mod_initialize(ModError*) {
         register_toggle("sol_unlimited", false, g_unlimitedVar) != MOD_OK ||
         register_toggle("bow_after_clear", false, g_bowLockVar) != MOD_OK ||
         register_toggle("magic_potion", false, g_potionVar) != MOD_OK ||
-        register_toggle("game_beaten", false, g_beatenVar) != MOD_OK)
+        register_toggle("game_beaten", false, g_beatenVar) != MOD_OK ||
+        register_toggle("early_master_sword", false, g_earlySwordVar) != MOD_OK ||
+        register_toggle("early_bow", false, g_earlyBowVar) != MOD_OK)
     {
         svc_log->error(mod_ctx, "failed to register settings");
         return MOD_ERROR;
@@ -1063,6 +1265,27 @@ MOD_EXPORT ModResult mod_initialize(ModError*) {
     if (result == MOD_OK) {
         result = mods::hook::add_post<BottleDrink>(on_drink_post);
     }
+    if (result == MOD_OK) {
+        result = mods::hook::add_post<BottleModel>(on_bottle_model_post);
+    }
+    if (result == MOD_OK) {
+        result = mods::hook::add_post<MasterSwordCheck>(on_master_check_post);
+    }
+    if (result == MOD_OK) {
+        result = mods::hook::add_pre<GetBow>(on_get_bow_pre);
+    }
+    if (result == MOD_OK) {
+        result = mods::hook::add_post<GetBow>(on_get_bow_post);
+    }
+    if (result == MOD_OK) {
+        result = mods::hook::add_pre<ItemIcon>(on_item_icon_pre);
+    }
+    if (result == MOD_OK) {
+        result = mods::hook::add_post<CollectCursor>(on_collect_cursor_post);
+    }
+    svc_item->set_check_resolver(mod_ctx, nullptr, bow_chest, nullptr, nullptr);
+    register_magic_text();
+    register_sword_text();
     if (result != MOD_OK) {
         svc_log->error(mod_ctx, "failed to install hooks");
         return result;
@@ -1084,8 +1307,12 @@ MOD_EXPORT ModResult mod_initialize(ModError*) {
             "Never runs out. R + X turns Sol on and off at any time.", g_unlimitedVar);
         add_toggle(pane, "Zelda's bow only after beating the game",
             "Off lets you use it as soon as you have the hero's bow.", g_bowLockVar);
-        add_toggle(pane, "Blue potion refills Sol",
-            "Blue potion and blue jelly fill the meter instead of hearts.", g_potionVar);
+        add_toggle(pane, "Magic potion",
+            "Blue potion, blue and purple jelly refill Sol instead.", g_potionVar);
+        add_toggle(pane, "Early Master Sword",
+            "The Ordon sword looks and hits like it until you earn the real one.", g_earlySwordVar);
+        add_toggle(pane, "Early hero's bow",
+            "Get the bow at the start of the game. Back up your save: it stays.", g_earlyBowVar);
         return MOD_OK;
     };
     return svc_ui->register_mods_panel(mod_ctx, &panel);
@@ -1096,6 +1323,7 @@ MOD_EXPORT ModResult mod_update(ModError*) {
 }
 
 MOD_EXPORT ModResult mod_shutdown(ModError*) {
+    set_arrow_light(nullptr);
     for (Shock& shock : g_shocks) end_shock(shock);
     // Give the game its own effect slots back.
     JPAEmitterManager* manager = dPa_control_c::getEmitterManager();
