@@ -23,6 +23,7 @@
 #include "JSystem/JParticle/JPAResourceManager.h"
 #include "d/actor/d_a_alink.h"
 #include "d/actor/d_a_arrow.h"
+#include "d/actor/d_a_b_gnd.h"
 #include "d/d_cc_d.h"
 #include "d/d_cc_uty.h"
 #include "d/d_com_inf_game.h"
@@ -50,6 +51,7 @@ DEFINE_HOOK(&daAlink_c::handleWolfHowl, HandleWolfHowl);
 DEFINE_HOOK(&daAlink_c::checkUpperItemActionBow, UpperActionBow);
 DEFINE_HOOK(&daArrow_c::arrowShooting, ArrowShooting);
 DEFINE_HOOK(&daAlink_c::draw, AlinkDraw);
+DEFINE_HOOK(&daAlink_c::commonBottleDrink, BottleDrink);
 DEFINE_HOOK(&dMeter2Draw_c::drawKanteraScreen, DrawKanteraScreen);
 
 namespace {
@@ -64,6 +66,10 @@ ConfigVarHandle g_damageVar = 0;
 ConfigVarHandle g_earlyVar = 0;
 ConfigVarHandle g_buttonVar = 0;
 ConfigVarHandle g_meterVar = 0;
+ConfigVarHandle g_unlimitedVar = 0;
+ConfigVarHandle g_bowLockVar = 0;
+ConfigVarHandle g_potionVar = 0;
+ConfigVarHandle g_beatenVar = 0;  // not shown: set when Ganondorf falls
 
 bool g_solOn = false;      // Sol switched on
 int g_solCharge = kSolMax;
@@ -83,9 +89,18 @@ bool get_bool(ConfigVarHandle var) {
     return svc_config->get_bool(mod_ctx, var, &value) == MOD_OK && value;
 }
 
-// Playing as human Link, and the options say this save may use Sol. Any sword.
-bool sol_available(daAlink_c* link) {
-    if (link->checkWolf()) {
+// A meter that actually drains.
+bool limited() {
+    return get_bool(g_meterVar) && !get_bool(g_unlimitedVar);
+}
+
+bool bow_allowed() {
+    return !get_bool(g_bowLockVar) || get_bool(g_beatenVar);
+}
+
+// The Master Sword can carry Sol: it is owned, and the options allow it.
+bool sword_path() {
+    if (!dComIfGs_isCollectSword(COLLECT_MASTER_SWORD)) {
         return false;
     }
     if (dComIfGs_isCollectSword(COLLECT_LIGHT_SWORD)) {
@@ -96,9 +111,18 @@ bool sol_available(daAlink_c* link) {
            std::strncmp(dComIfGp_getStartStageName(), "D_MN08", 6) != 0;
 }
 
-// Only the Master Sword takes Sol itself, and only its hits fill the meter.
+bool bow_path() {
+    return bow_allowed() && dComIfGs_getItem(SLOT_4, false) == dItemNo_BOW_e;
+}
+
+// The meter and R + X work for human Link once either weapon can use Sol.
+bool sol_available(daAlink_c* link) {
+    return !link->checkWolf() && (sword_path() || bow_path());
+}
+
+// Only the Master Sword takes Sol itself.
 bool sol_usable(daAlink_c* link) {
-    if (!sol_available(link) || !link->checkMasterSwordEquip()) {
+    if (link->checkWolf() || !sword_path() || !link->checkMasterSwordEquip()) {
         return false;
     }
     return !dComIfGs_isCollectSword(COLLECT_LIGHT_SWORD) ||
@@ -107,7 +131,7 @@ bool sol_usable(daAlink_c* link) {
 
 // With the meter, Sol stays on until it is empty. Without it, R + X flips it.
 bool sol_on() {
-    if (get_bool(g_meterVar)) {
+    if (limited()) {
         return g_solOn && g_solCharge > 0;
     }
     return !get_bool(g_buttonVar) || g_solOn;
@@ -115,7 +139,7 @@ bool sol_on() {
 
 // Whether the bow comes out as the light bow.
 bool sol_ready(daAlink_c* link) {
-    return sol_available(link) && sol_on();
+    return sol_available(link) && bow_allowed() && sol_on();
 }
 
 // Zelda's bow and light arrow, loaded from the final battle's archive.
@@ -601,7 +625,7 @@ void update_arrow_effects(daAlink_c* link) {
 
     fopAc_ac_c* held = link->mItemAcKeep.getActor();
     if (g_solBow && held != nullptr && fopAcM_GetName(held) == fpcNm_ARROW_e &&
-        (!get_bool(g_meterVar) || g_solCharge > 0))
+        (!limited() || g_solCharge > 0))
     {
         glowing = static_cast<daArrow_c*>(held);
     }
@@ -625,7 +649,7 @@ void burst_on_hit(dCcD_GObjInf* collider) {
 // The light bow only fires light arrows. With the meter empty it acts like having
 // no arrows: nothing gets nocked, so nothing fires until the bow is put away.
 bool light_bow_empty() {
-    return g_solBow && get_bool(g_meterVar) && g_solCharge <= 0;
+    return g_solBow && limited() && g_solCharge <= 0;
 }
 
 void unnock_if_empty(daAlink_c* link) {
@@ -659,7 +683,7 @@ void track_bow(daAlink_c* link) {
         load_zelda_models();
         fopAc_ac_c* held = link->mItemAcKeep.getActor();
         if (held != nullptr && fopAcM_GetName(held) == fpcNm_ARROW_e &&
-            (!get_bool(g_meterVar) || g_solCharge > 0))
+            (!limited() || g_solCharge > 0))
         {
             daArrow_c* arrow = static_cast<daArrow_c*>(held);
             if (arrow->mArrowType == 0) {
@@ -672,6 +696,14 @@ void track_bow(daAlink_c* link) {
 void on_light_sword_check_post(ModContext*, void* args, void*, void*) {
     daAlink_c* link = mods::arg<daAlink_c*>(args, 0);
     g_forced = false;
+    if (get_bool(g_unlimitedVar)) {
+        g_solCharge = kSolMax;
+    }
+    // Remember the final blow on Ganondorf (22 = his defeat).
+    b_gnd_class* ganon = static_cast<b_gnd_class*>(fopAcM_SearchByName(fpcNm_B_GND_e));
+    if (ganon != nullptr && ganon->mActionMode == 22 && !get_bool(g_beatenVar)) {
+        svc_config->set_bool(mod_ctx, g_beatenVar, true);
+    }
     // With the R + X option off, a full meter switches Sol on by itself.
     if (get_bool(g_meterVar) && !get_bool(g_buttonVar) && g_solCharge >= kSolMax) {
         g_solOn = true;
@@ -703,7 +735,7 @@ HookAction on_wolf_howl_pre(ModContext*, void* args, void*, void*) {
     if (!get_bool(g_buttonVar) || !sol_available(link)) {
         return HOOK_CONTINUE;
     }
-    if (!get_bool(g_meterVar)) {
+    if (!limited()) {
         g_solOn = !g_solOn;
     } else if (!g_solOn && g_solCharge >= kSolMax) {
         g_solOn = true;
@@ -717,7 +749,7 @@ HookAction on_bow_action_pre(ModContext*, void* args, void*, void*) {
     // Runs just before the game checks for the button release.
     unnock_if_empty(link);
     if (g_solBow && sol_available(link) && link->mEquipItem != dItemNo_PACHINKO_e &&
-        (!get_bool(g_meterVar) || g_solCharge > 0) && link->field_0x301e == 1)
+        (!limited() || g_solCharge > 0) && link->field_0x301e == 1)
     {
         link->field_0x301e = 0;
         if (link->mItemAcKeep.getActor() != nullptr) {
@@ -749,7 +781,7 @@ void on_arrow_shot_post(ModContext*, void* args, void*, void*) {
     {
         return;
     }
-    if (get_bool(g_meterVar)) {
+    if (limited()) {
         if (g_solCharge <= 0) {
             return;
         }
@@ -832,7 +864,10 @@ void on_damage_post(ModContext*, void* args, void*, void*) {
 
     fopAc_ac_c* enemy = mods::arg<fopAc_ac_c*>(args, 0);
     daAlink_c* link = static_cast<daAlink_c*>(dComIfGp_getPlayer(0));
-    if (!get_bool(g_meterVar) || link == nullptr || !sol_usable(link)) {
+    // Any Master Sword hit fills the meter while Sol is off.
+    if (!limited() || link == nullptr || !sol_available(link) ||
+        !link->checkMasterSwordEquip())
+    {
         return;
     }
 
@@ -867,6 +902,28 @@ void on_damage_post(ModContext*, void* args, void*, void*) {
             g_solCharge = kSolMax;
         }
     }
+}
+
+// Magic potion: blue potion and blue jelly fill the Sol meter instead of hearts.
+float g_lifeBefore = 0.0f;
+
+HookAction on_drink_pre(ModContext*, void*, void*, void*) {
+    g_lifeBefore = dComIfGp_getItemLifeCount();
+    return HOOK_CONTINUE;
+}
+
+void on_drink_post(ModContext*, void* args, void*, void*) {
+    daAlink_c* link = mods::arg<daAlink_c*>(args, 0);
+    const bool blue = link->mEquipItem == dItemNo_BLUE_BOTTLE_e ||
+                      link->mEquipItem == dItemNo_CHUCHU_BLUE_e;
+    const float added = dComIfGp_getItemLifeCount() - g_lifeBefore;
+    if (!blue || added <= 0.0f || !get_bool(g_potionVar) || !get_bool(g_meterVar) ||
+        !sol_available(link))
+    {
+        return;
+    }
+    dComIfGp_setItemLifeCount(-added, 0);
+    g_solCharge = kSolMax;
 }
 
 // Draws a copy of the lantern meter under the hearts.
@@ -931,7 +988,9 @@ void on_meter_draw_post(ModContext*, void* args, void*, void*) {
     {
         targetY += (bottom.y - top.y) * 1.4f;
     }
-    g_meterX += left.x - top.x;
+    // The bar's end cap sticks out left of its base, so push it in to meet the hearts.
+    const float capWidth = 12.0f * meter->mpLifeParent->getPanePtr()->mScaleX;
+    g_meterX += left.x + capWidth - top.x;
     g_meterY += targetY - top.y;
 }
 
@@ -963,7 +1022,11 @@ MOD_EXPORT ModResult mod_initialize(ModError*) {
         register_toggle("light_damage", true, g_damageVar) != MOD_OK ||
         register_toggle("early_unlock", false, g_earlyVar) != MOD_OK ||
         register_toggle("sol_button", true, g_buttonVar) != MOD_OK ||
-        register_toggle("sol_meter", true, g_meterVar) != MOD_OK)
+        register_toggle("sol_meter", true, g_meterVar) != MOD_OK ||
+        register_toggle("sol_unlimited", false, g_unlimitedVar) != MOD_OK ||
+        register_toggle("bow_after_clear", false, g_bowLockVar) != MOD_OK ||
+        register_toggle("magic_potion", false, g_potionVar) != MOD_OK ||
+        register_toggle("game_beaten", false, g_beatenVar) != MOD_OK)
     {
         svc_log->error(mod_ctx, "failed to register settings");
         return MOD_ERROR;
@@ -994,6 +1057,12 @@ MOD_EXPORT ModResult mod_initialize(ModError*) {
     if (result == MOD_OK) {
         result = mods::hook::add_post<AlinkDraw>(on_link_draw_post);
     }
+    if (result == MOD_OK) {
+        result = mods::hook::add_pre<BottleDrink>(on_drink_pre);
+    }
+    if (result == MOD_OK) {
+        result = mods::hook::add_post<BottleDrink>(on_drink_post);
+    }
     if (result != MOD_OK) {
         svc_log->error(mod_ctx, "failed to install hooks");
         return result;
@@ -1011,6 +1080,12 @@ MOD_EXPORT ModResult mod_initialize(ModError*) {
             "Hold R and press X. With the meter, only when it is full.", g_buttonVar);
         add_toggle(pane, "Sol capacity meter",
             "Stays on until empty. Refill with the Master Sword.", g_meterVar);
+        add_toggle(pane, "Unlimited Sol meter",
+            "Never runs out. R + X turns Sol on and off at any time.", g_unlimitedVar);
+        add_toggle(pane, "Zelda's bow only after beating the game",
+            "Off lets you use it as soon as you have the hero's bow.", g_bowLockVar);
+        add_toggle(pane, "Blue potion refills Sol",
+            "Blue potion and blue jelly fill the meter instead of hearts.", g_potionVar);
         return MOD_OK;
     };
     return svc_ui->register_mods_panel(mod_ctx, &panel);
