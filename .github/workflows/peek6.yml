@@ -1,0 +1,18 @@
+name: Get sound code
+on:
+  push:
+    paths: ['.github/workflows/peek6.yml']
+jobs:
+  peek:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          git clone --depth 1 --branch v2.0.3 https://github.com/TwilitRealm/dusklight.git d
+          cd d
+          mkdir ../out
+          cp --parents src/d/actor/d_a_b_gnd.cpp src/Z2AudioLib/Z2SceneMgr.cpp src/Z2AudioLib/Z2SoundObject.cpp include/Z2AudioLib/Z2SceneMgr.h include/Z2AudioLib/Z2SoundObject.h ../out/ || true
+          grep -rn "Z2SE_ZELDA_ARROW" src include > ../out/search.txt || true
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sound-code
+          path: out/
