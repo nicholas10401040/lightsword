@@ -11,15 +11,18 @@
 
 #include "JSystem/J2DGraph/J2DGrafContext.h"
 #include "JSystem/J2DGraph/J2DScreen.h"
+#include "JSystem/J3DGraphAnimator/J3DModel.h"
 #include "d/actor/d_a_alink.h"
 #include "d/actor/d_a_arrow.h"
 #include "d/d_cc_d.h"
 #include "d/d_cc_uty.h"
 #include "d/d_com_inf_game.h"
+#include "d/d_kankyo.h"
 #include "d/d_meter2_draw.h"
 #include "d/d_pane_class.h"
 #include "d/d_stage.h"
 #include "f_op/f_op_actor_mng.h"
+#include "m_Do/m_Do_ext.h"
 
 DEFINE_MOD();
 IMPORT_SERVICE(LogService, svc_log);
@@ -32,6 +35,7 @@ DEFINE_HOOK(cc_at_check, CcAtCheck);
 DEFINE_HOOK(&daAlink_c::handleWolfHowl, HandleWolfHowl);
 DEFINE_HOOK(&daAlink_c::checkUpperItemActionBow, UpperActionBow);
 DEFINE_HOOK(&daArrow_c::arrowShooting, ArrowShooting);
+DEFINE_HOOK(&daAlink_c::draw, AlinkDraw);
 DEFINE_HOOK(&dMeter2Draw_c::drawKanteraScreen, DrawKanteraScreen);
 
 namespace {
@@ -84,6 +88,76 @@ bool sol_ready(daAlink_c* link) {
            (!get_bool(g_meterVar) || g_solCharge > 0);
 }
 
+// Zelda's bow and light arrow, loaded from the final battle's archive.
+constexpr int kArrowModels = 8;
+request_of_phase_process_class g_zeldaPhase = {};
+JKRSolidHeap* g_zeldaHeap = nullptr;
+J3DModel* g_zeldaBow = nullptr;
+J3DModel* g_lightArrows[kArrowModels] = {};
+int g_nextModel = 0;
+bool g_zeldaTried = false;
+J3DModel* g_linkBow = nullptr;  // Link's own bow while ours is being drawn
+
+J3DModel* make_model(int resource) {
+    J3DModelData* data = static_cast<J3DModelData*>(dComIfG_getObjectRes("HoZelda", resource));
+    return data != nullptr ? mDoExt_J3DModel__create(data, 0x80000, 0x11000084) : nullptr;
+}
+
+void load_zelda_models() {
+    if (g_zeldaTried || dComIfG_resLoad(&g_zeldaPhase, "HoZelda") != cPhs_COMPLEATE_e) {
+        return;
+    }
+    g_zeldaTried = true;
+    g_zeldaHeap = mDoExt_createSolidHeapFromGameToCurrent(0x40000, 0x20);
+    if (g_zeldaHeap != nullptr) {
+        g_zeldaBow = make_model(0x20);
+        for (J3DModel*& model : g_lightArrows) {
+            model = make_model(0x1f);
+        }
+        mDoExt_restoreCurrentHeap();
+        mDoExt_adjustSolidHeap(g_zeldaHeap);
+    }
+    char line[96];
+    std::snprintf(line, sizeof(line), "SOLLOOK heap=%d bow=%d arrow=%d",
+        static_cast<int>(g_zeldaHeap != nullptr), static_cast<int>(g_zeldaBow != nullptr),
+        static_cast<int>(g_lightArrows[0] != nullptr));
+    svc_log->info(mod_ctx, line);
+}
+
+void use_light_arrow_model(daArrow_c* arrow) {
+    for (J3DModel* model : g_lightArrows) {
+        if (model == nullptr || arrow->mpModel == model) {
+            return;
+        }
+    }
+    arrow->mpModel = g_lightArrows[g_nextModel];
+    g_nextModel = (g_nextModel + 1) % kArrowModels;
+}
+
+// Show Zelda's bow in place of Link's only while he is being drawn, so the game's
+// own bow animation keeps working on Link's model.
+HookAction on_link_draw_pre(ModContext*, void* args, void*, void*) {
+    daAlink_c* link = mods::arg<daAlink_c*>(args, 0);
+    g_linkBow = nullptr;
+    const bool bowOut = link->mEquipItem == dItemNo_BOW_e ||
+                        link->mEquipItem == dItemNo_BOMB_ARROW_e;
+    if (g_solBow && bowOut && g_zeldaBow != nullptr && link->mHeldItemModel != nullptr) {
+        g_zeldaBow->setBaseTRMtx(link->mHeldItemModel->getBaseTRMtx());
+        g_zeldaBow->calc();
+        g_env_light.setLightTevColorType_MAJI(g_zeldaBow, &link->tevStr);
+        g_linkBow = link->mHeldItemModel;
+        link->mHeldItemModel = g_zeldaBow;
+    }
+    return HOOK_CONTINUE;
+}
+
+void on_link_draw_post(ModContext*, void* args, void*, void*) {
+    if (g_linkBow != nullptr) {
+        mods::arg<daAlink_c*>(args, 0)->mHeldItemModel = g_linkBow;
+        g_linkBow = nullptr;
+    }
+}
+
 // Runs every frame. When the bow is newly taken out, Sol on gives the light bow.
 void track_bow(daAlink_c* link) {
     static bool bowWasOut = false;
@@ -100,6 +174,20 @@ void track_bow(daAlink_c* link) {
         g_solBow = false;
     }
     bowWasOut = bowOut;
+
+    // While the light bow is out, the nocked arrow looks like a light arrow.
+    if (g_solBow) {
+        load_zelda_models();
+        fopAc_ac_c* held = link->mItemAcKeep.getActor();
+        if (held != nullptr && fopAcM_GetName(held) == fpcNm_ARROW_e &&
+            (!get_bool(g_meterVar) || g_solCharge > 0))
+        {
+            daArrow_c* arrow = static_cast<daArrow_c*>(held);
+            if (arrow->mArrowType == 0) {
+                use_light_arrow_model(arrow);
+            }
+        }
+    }
 }
 
 void on_light_sword_check_post(ModContext*, void* args, void*, void*) {
@@ -190,6 +278,7 @@ void on_arrow_shot_post(ModContext*, void* args, void*, void*) {
         }
     }
     arrow->field_0x688.SetAtMtrl(dCcD_MTRL_LIGHT);
+    use_light_arrow_model(arrow);
     g_solArrows[g_nextArrow] = collider;
     g_nextArrow = (g_nextArrow + 1) % 6;
 }
@@ -405,6 +494,12 @@ MOD_EXPORT ModResult mod_initialize(ModError*) {
     }
     if (result == MOD_OK) {
         result = mods::hook::add_post<ArrowShooting>(on_arrow_shot_post);
+    }
+    if (result == MOD_OK) {
+        result = mods::hook::add_pre<AlinkDraw>(on_link_draw_pre);
+    }
+    if (result == MOD_OK) {
+        result = mods::hook::add_post<AlinkDraw>(on_link_draw_post);
     }
     if (result != MOD_OK) {
         svc_log->error(mod_ctx, "failed to install hooks");
